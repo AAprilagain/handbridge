@@ -13,7 +13,7 @@
 需要 Windows 10/11 x64、普通摄像头，以及交互式桌面会话。先安装 [uv](https://docs.astral.sh/uv/getting-started/installation/)，然后在 PowerShell 运行：
 
 ```powershell
-git clone https://github.com/AAprilagain/visualfinal.git handbridge
+git clone https://github.com/AAprilagain/handbridge.git
 cd handbridge
 uv sync --locked
 uv run python scripts/fetch_model.py
