@@ -1,0 +1,352 @@
+"""Lifecycle and safety tests with synthetic capture and an in-memory backend."""
+
+import copy
+import os
+import threading
+import time
+from collections import deque
+from dataclasses import dataclass
+
+import numpy as np
+import pytest
+
+os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
+
+from PySide6.QtCore import QCoreApplication, QTimer
+from PySide6.QtWidgets import QApplication
+
+from handbridge import runtime as runtime_module
+from handbridge.actions import ActionExecutor, RecordingBackend
+from handbridge.models import GestureEvent, HandSample, RecognitionResult
+from handbridge.recording import LandmarkRecorder, read_recording
+from handbridge.settings import AppSettings
+
+
+@pytest.fixture(scope="session")
+def qt_app():
+    application = QCoreApplication.instance() or QApplication([])
+    yield application
+
+
+def spin_until(predicate, timeout=3):
+    deadline = time.perf_counter() + timeout
+    while time.perf_counter() < deadline:
+        QCoreApplication.processEvents()
+        if predicate():
+            return
+        time.sleep(.003)
+    QCoreApplication.processEvents()
+    assert predicate(), "Timed out waiting for the synthetic runtime"
+
+
+class FakeCapture:
+    def __init__(self, opened=True, *, fail_after=None, delay=.003):
+        self.opened = opened
+        self.fail_after = fail_after
+        self.delay = delay
+        self.reads = 0
+        self.released = False
+
+    def isOpened(self):
+        return self.opened
+
+    def read(self):
+        time.sleep(self.delay)
+        self.reads += 1
+        if self.released or self.fail_after is not None and self.reads > self.fail_after:
+            return False, None
+        return True, np.zeros((48, 64, 3), dtype=np.uint8)
+
+    def release(self):
+        self.released = True
+
+
+class FakeTracker:
+    def __init__(self, *, backend, dominant_hand):
+        self.dominant_hand = dominant_hand
+        self.closed = False
+        self.calls = 0
+
+    def process(self, frame, timestamp):
+        self.calls += 1
+        return HandSample(timestamp, ())
+
+    def close(self):
+        self.closed = True
+
+
+class Script:
+    def __init__(self):
+        self.pending = deque()
+        self.lock = threading.Lock()
+        self.consumed = 0
+
+    def queue(self, *names):
+        with self.lock:
+            self.pending.extend(names)
+
+    def process(self, sample):
+        with self.lock:
+            if not self.pending:
+                return RecognitionResult([])
+            name = self.pending.popleft()
+            self.consumed += 1
+        event = GestureEvent(name, sample.timestamp, {"x": .5, "y": .5, "amount": 1})
+        return RecognitionResult([event], name)
+
+
+class SlowBackend(RecordingBackend):
+    def click(self, button="left", clicks=1):
+        time.sleep(.004)
+        super().click(button, clicks)
+
+
+@dataclass
+class Harness:
+    runtime: runtime_module.GestureRuntime
+    backend: RecordingBackend
+    executor: ActionExecutor
+    captures: list
+    trackers: list
+    script: Script
+
+    def start(self):
+        self.runtime.start()
+        spin_until(lambda: self.runtime.state == "preview")
+
+
+@pytest.fixture
+def make_runtime(qt_app, monkeypatch):
+    harnesses = []
+
+    def create(*, backend=None, capture_factory=None, tracker_factory=None):
+        captures, trackers = [], []
+        script = Script()
+
+        def capture(index):
+            result = capture_factory(index) if capture_factory else FakeCapture()
+            captures.append(result)
+            return result
+
+        def tracker(**kwargs):
+            result = tracker_factory(**kwargs) if tracker_factory else FakeTracker(**kwargs)
+            trackers.append(result)
+            return result
+
+        monkeypatch.setattr(runtime_module, "GestureRecognizer", lambda config: script)
+        backend = backend if backend is not None else RecordingBackend()
+        executor = ActionExecutor(backend)
+        runtime = runtime_module.GestureRuntime(
+            AppSettings(show_skeleton=False, mirror=False), capture_factory=capture,
+            tracker_factory=tracker, executor=executor, window_provider=lambda: "test editor",
+        )
+        harness = Harness(runtime, backend, executor, captures, trackers, script)
+        harnesses.append(harness)
+        return harness
+
+    yield create
+    for harness in harnesses:
+        harness.runtime.stop()
+        spin_until(lambda: harness.runtime._session is None)
+        harness.runtime._poll_timer.stop()
+
+
+def test_camera_open_failure_reports_error_and_can_retry(make_runtime):
+    attempts = 0
+
+    def capture(index):
+        nonlocal attempts
+        attempts += 1
+        return FakeCapture(opened=attempts > 1)
+
+    harness = make_runtime(capture_factory=capture)
+    errors, states = [], []
+    harness.runtime.error_occurred.connect(errors.append)
+    harness.runtime.status_changed.connect(states.append)
+    harness.runtime.start()
+    spin_until(lambda: harness.runtime.state == "error")
+    assert errors and "无法打开摄像头" in errors[-1]
+    assert "preview" not in states
+    assert harness.captures[0].released
+    harness.start()
+    assert attempts == 2
+    assert not harness.backend.events
+
+
+def test_tracker_initialization_failure_releases_camera_and_allows_retry(make_runtime):
+    attempts = 0
+
+    def tracker(**kwargs):
+        nonlocal attempts
+        attempts += 1
+        if attempts == 1:
+            raise RuntimeError("synthetic tracker failure")
+        return FakeTracker(**kwargs)
+
+    harness = make_runtime(tracker_factory=tracker)
+    errors = []
+    harness.runtime.error_occurred.connect(errors.append)
+    harness.runtime.start()
+    spin_until(lambda: harness.runtime.state == "error")
+    assert errors == ["synthetic tracker failure"]
+    assert harness.captures[0].released
+    harness.start()
+
+
+def test_twenty_start_stop_cycles_have_independent_sessions(make_runtime):
+    harness = make_runtime()
+    session_numbers = []
+    for _ in range(20):
+        harness.start()
+        session = harness.runtime._session
+        session_numbers.append(session.number)
+        assert not session.stop.is_set()
+        harness.runtime.stop()
+        spin_until(lambda: harness.runtime.state == "stopped")
+        assert harness.runtime._session is None
+        assert not session.thread.is_alive()
+        assert not session.capture_thread.is_alive()
+    assert session_numbers == list(range(1, 21))
+    assert len(harness.captures) == len(harness.trackers) == 20
+    assert all(camera.released for camera in harness.captures)
+    assert all(tracker.closed for tracker in harness.trackers)
+    assert not harness.backend.events
+
+
+def test_preview_publishes_recognition_without_sending_input(make_runtime):
+    harness = make_runtime()
+    results = []
+    harness.runtime.result_ready.connect(results.append)
+    harness.start()
+    harness.script.queue("drag_start", "click", "swipe_left", "drag_end")
+    spin_until(lambda: sum(len(result.events) for result in results) >= 4)
+    assert not harness.backend.events
+    assert not harness.executor.held_buttons
+
+
+@pytest.mark.parametrize("operation", ["pause", "stop", "apply_settings", "disable_control"])
+def test_pausing_stopping_or_changing_profile_releases_drag(make_runtime, operation):
+    harness = make_runtime()
+    harness.start()
+    harness.runtime.set_control_enabled(True)
+    harness.script.queue("drag_start")
+    spin_until(lambda: "left" in harness.executor.held_buttons)
+    if operation == "apply_settings":
+        settings = copy.deepcopy(harness.runtime.settings)
+        settings.profile_mode, settings.locked_profile = "locked", "browser"
+        harness.runtime.apply_settings(settings)
+    elif operation == "disable_control":
+        harness.runtime.set_control_enabled(False)
+    else:
+        getattr(harness.runtime, operation)()
+    assert not harness.executor.held_buttons
+    assert harness.backend.events[-1] == ("mouse_up", "left")
+    count = len(harness.backend.events)
+    if operation != "stop":
+        harness.script.queue("click", "drag_start")
+        spin_until(lambda: harness.script.consumed >= 3)
+        assert len(harness.backend.events) == count
+        assert not harness.captures[-1].released
+
+
+def test_stop_returns_before_worker_finishes_and_event_loop_stays_responsive(make_runtime):
+    harness = make_runtime(capture_factory=lambda index: FakeCapture(delay=.05))
+    harness.start()
+    started = time.perf_counter()
+    harness.runtime.stop()
+    assert time.perf_counter() - started < .04
+    responsive = []
+    QTimer.singleShot(0, lambda: responsive.append(True))
+    spin_until(lambda: bool(responsive))
+    spin_until(lambda: harness.runtime.state == "stopped")
+
+
+def test_camera_disconnect_reports_error_and_releases_pressed_input(make_runtime):
+    harness = make_runtime(capture_factory=lambda index: FakeCapture(fail_after=100))
+    errors = []
+    harness.runtime.error_occurred.connect(errors.append)
+    harness.start()
+    harness.runtime.set_control_enabled(True)
+    harness.script.queue("drag_start")
+    spin_until(lambda: "left" in harness.executor.held_buttons)
+    spin_until(lambda: harness.runtime.state == "error")
+    assert not harness.executor.held_buttons
+    assert ("mouse_up", "left") in harness.backend.events
+    assert errors and "连续读取失败" in errors[-1]
+
+
+def test_slow_backend_and_delayed_ui_poll_preserve_all_discrete_events(make_runtime):
+    harness = make_runtime(backend=SlowBackend())
+    harness.start()
+    harness.runtime.set_control_enabled(True)
+    results = []
+    harness.runtime.result_ready.connect(results.append)
+    harness.runtime._poll_timer.stop()
+    harness.script.queue(*(["click"] * 40), "drag_start", "drag_end")
+    deadline = time.perf_counter() + 3
+    while time.perf_counter() < deadline:
+        # Deliberately withhold UI polling: only preview frames may coalesce.
+        if len(harness.backend.events) == 42:
+            break
+        time.sleep(.005)
+    assert harness.backend.events.count(("click", "left", 1)) == 40
+    assert harness.backend.events[-2:] == [("mouse_down", "left"), ("mouse_up", "left")]
+    harness.runtime._poll()
+    assert len(results) == 1
+    assert [event.name for event in results[0].events].count("click") == 40
+    assert [event.name for event in results[0].events][-2:] == ["drag_start", "drag_end"]
+    assert not harness.executor.held_buttons
+    harness.runtime._poll_timer.start()
+
+
+def test_replay_never_enables_desktop_control(make_runtime, tmp_path):
+    path = tmp_path / "replay.jsonl"
+    recorder = LandmarkRecorder(path)
+    for timestamp in (0, .15, .3):
+        recorder.write(HandSample(timestamp, ()), RecognitionResult([]))
+    recorder.close()
+    harness = make_runtime()
+    finished = []
+    harness.runtime.replay_finished.connect(lambda: finished.append(True))
+    harness.script.queue("drag_start", "click", "drag_end")
+    harness.runtime.start_replay(path)
+    spin_until(lambda: harness.runtime.state == "preview")
+    assert harness.runtime.replay_active
+    harness.runtime.set_control_enabled(True)
+    assert not harness.runtime._control
+    assert harness.runtime.state == "preview"
+    spin_until(lambda: bool(finished))
+    assert harness.runtime.state == "stopped"
+    assert not harness.backend.events
+    assert not harness.captures
+
+
+def test_corrupt_replay_is_rejected_without_starting_session(make_runtime, tmp_path):
+    path = tmp_path / "broken.jsonl"
+    path.write_text("not JSON", encoding="utf-8")
+    harness = make_runtime()
+    errors = []
+    harness.runtime.error_occurred.connect(errors.append)
+    harness.runtime.start_replay(path)
+    assert errors and "无法打开回放" in errors[-1]
+    assert harness.runtime.state == "stopped"
+    assert harness.runtime._session is None
+    assert not harness.backend.events
+
+
+def test_recording_lifecycle_saves_only_keypoints_and_closes_on_stop(make_runtime, tmp_path):
+    harness = make_runtime()
+    harness.start()
+    path = tmp_path / "session.jsonl"
+    changes = []
+    harness.runtime.recording_changed.connect(changes.append)
+    harness.runtime.start_recording(path)
+    harness.script.queue("click")
+    spin_until(lambda: harness.script.consumed == 1)
+    harness.runtime.stop()
+    spin_until(lambda: harness.runtime.state == "stopped")
+    samples = list(read_recording(path))
+    assert samples and all(not sample.landmarks for sample in samples)
+    assert changes == [True, False]
+    assert harness.runtime._recorder is None
+    assert not harness.backend.events

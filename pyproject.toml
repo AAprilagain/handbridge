@@ -1,0 +1,41 @@
+[build-system]
+requires = ["hatchling>=1.26,<2"]
+build-backend = "hatchling.build"
+
+[project]
+name = "handbridge"
+version = "0.2.0"
+description = "A local hand gesture desktop workbench with calibration and replay"
+readme = "README.md"
+requires-python = ">=3.11,<3.12"
+dependencies = [
+  "PySide6-Essentials>=6.8,<7",
+  "mediapipe==0.10.21",
+  "numpy>=1.26,<2",
+  "opencv-contrib-python>=4.10,<4.12",
+  "PyAutoGUI==0.9.54",
+  "PyGetWindow==0.0.9; sys_platform == 'win32'",
+  "platformdirs>=4,<5",
+]
+
+[project.scripts]
+handbridge = "handbridge.app:main"
+
+[dependency-groups]
+dev = ["pytest>=8,<9", "ruff>=0.11,<1", "pyinstaller>=6,<7"]
+
+[tool.hatch.build.targets.wheel]
+packages = ["handbridge"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+addopts = "-ra"
+
+[tool.ruff]
+target-version = "py311"
+line-length = 100
+include = ["handbridge/**/*.py", "tests/**/*.py", "scripts/**/*.py", "main.py"]
+extend-exclude = [".tools", ".python", ".uv-cache", ".venv", "artifacts", "build", "dist"]
+
+[tool.ruff.lint]
+select = ["E4", "E7", "E9", "F", "I"]

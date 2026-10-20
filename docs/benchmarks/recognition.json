@@ -1,0 +1,957 @@
+{
+  "schema_version": 1,
+  "generated_at_utc": "2026-10-20T11:35:41.281371+00:00",
+  "environment": {
+    "python": "3.11.17",
+    "platform": "Windows-10-10.0.26300-SP0"
+  },
+  "methodology": {
+    "input": "Deterministic anatomical toy landmarks, with the same timed paths at 15/30/60 FPS.",
+    "timing": "perf_counter_ns around recognition only; input preparation/event aggregation excluded; one warm-up pass.",
+    "discrete_events": "All events except per-frame move/drag updates; list order and counts compared across FPS.",
+    "rotation_scale": "Pointer posture rotated in the image plane by 0/90/180/270 degrees at 3 palm scales.",
+    "limits": [
+      "Synthetic sequences do not measure real-user gesture accuracy or robustness to detector noise.",
+      "Camera acquisition, MediaPipe detection, Qt drawing and actual desktop input are excluded.",
+      "Both recognizers retain their original default thresholds/hold durations; this is a behavior comparison, not an isolated algorithm ablation.",
+      "Legacy uses virtual time, a 1920x1080 screen stub, MediaPipe enum stubs and scalar np.interp substitution; its CPU timings are illustrative.",
+      "Absolute CPU timings vary with machine load, Python version and power settings; no end-to-end latency claim is implied."
+    ]
+  },
+  "current": {
+    "fps_cases": [
+      {
+        "fps": 15,
+        "scenario": "swipe_left",
+        "frames_per_pass": 19,
+        "measured_passes": 10,
+        "event_counts": {
+          "swipe_left": 1
+        },
+        "discrete_events": [
+          "swipe_left"
+        ],
+        "repeat_consistent": true,
+        "recognition_ms": {
+          "p50": 0.0281,
+          "p95": 0.0325,
+          "samples": 190
+        }
+      },
+      {
+        "fps": 15,
+        "scenario": "swipe_right",
+        "frames_per_pass": 19,
+        "measured_passes": 10,
+        "event_counts": {
+          "swipe_right": 1
+        },
+        "discrete_events": [
+          "swipe_right"
+        ],
+        "repeat_consistent": true,
+        "recognition_ms": {
+          "p50": 0.0272,
+          "p95": 0.0296,
+          "samples": 190
+        }
+      },
+      {
+        "fps": 15,
+        "scenario": "swipe_up",
+        "frames_per_pass": 19,
+        "measured_passes": 10,
+        "event_counts": {
+          "swipe_up": 1
+        },
+        "discrete_events": [
+          "swipe_up"
+        ],
+        "repeat_consistent": true,
+        "recognition_ms": {
+          "p50": 0.0268,
+          "p95": 0.0284,
+          "samples": 190
+        }
+      },
+      {
+        "fps": 15,
+        "scenario": "swipe_down",
+        "frames_per_pass": 19,
+        "measured_passes": 10,
+        "event_counts": {
+          "swipe_down": 1
+        },
+        "discrete_events": [
+          "swipe_down"
+        ],
+        "repeat_consistent": true,
+        "recognition_ms": {
+          "p50": 0.0269,
+          "p95": 0.0288,
+          "samples": 190
+        }
+      },
+      {
+        "fps": 15,
+        "scenario": "click",
+        "frames_per_pass": 16,
+        "measured_passes": 10,
+        "event_counts": {
+          "click": 1,
+          "move": 12
+        },
+        "discrete_events": [
+          "click"
+        ],
+        "repeat_consistent": true,
+        "recognition_ms": {
+          "p50": 0.0272,
+          "p95": 0.0289,
+          "samples": 160
+        }
+      },
+      {
+        "fps": 15,
+        "scenario": "double_click",
+        "frames_per_pass": 16,
+        "measured_passes": 10,
+        "event_counts": {
+          "double_click": 1,
+          "move": 9
+        },
+        "discrete_events": [
+          "double_click"
+        ],
+        "repeat_consistent": true,
+        "recognition_ms": {
+          "p50": 0.0271,
+          "p95": 0.0285,
+          "samples": 160
+        }
+      },
+      {
+        "fps": 15,
+        "scenario": "drag",
+        "frames_per_pass": 28,
+        "measured_passes": 10,
+        "event_counts": {
+          "drag": 7,
+          "drag_end": 1,
+          "drag_start": 1,
+          "move": 9
+        },
+        "discrete_events": [
+          "drag_start",
+          "drag_end"
+        ],
+        "repeat_consistent": true,
+        "recognition_ms": {
+          "p50": 0.0269,
+          "p95": 0.0282,
+          "samples": 280
+        }
+      },
+      {
+        "fps": 30,
+        "scenario": "swipe_left",
+        "frames_per_pass": 37,
+        "measured_passes": 10,
+        "event_counts": {
+          "swipe_left": 1
+        },
+        "discrete_events": [
+          "swipe_left"
+        ],
+        "repeat_consistent": true,
+        "recognition_ms": {
+          "p50": 0.027,
+          "p95": 0.0289,
+          "samples": 370
+        }
+      },
+      {
+        "fps": 30,
+        "scenario": "swipe_right",
+        "frames_per_pass": 37,
+        "measured_passes": 10,
+        "event_counts": {
+          "swipe_right": 1
+        },
+        "discrete_events": [
+          "swipe_right"
+        ],
+        "repeat_consistent": true,
+        "recognition_ms": {
+          "p50": 0.027,
+          "p95": 0.0283,
+          "samples": 370
+        }
+      },
+      {
+        "fps": 30,
+        "scenario": "swipe_up",
+        "frames_per_pass": 37,
+        "measured_passes": 10,
+        "event_counts": {
+          "swipe_up": 1
+        },
+        "discrete_events": [
+          "swipe_up"
+        ],
+        "repeat_consistent": true,
+        "recognition_ms": {
+          "p50": 0.02695,
+          "p95": 0.0285,
+          "samples": 370
+        }
+      },
+      {
+        "fps": 30,
+        "scenario": "swipe_down",
+        "frames_per_pass": 37,
+        "measured_passes": 10,
+        "event_counts": {
+          "swipe_down": 1
+        },
+        "discrete_events": [
+          "swipe_down"
+        ],
+        "repeat_consistent": true,
+        "recognition_ms": {
+          "p50": 0.0273,
+          "p95": 0.0296,
+          "samples": 370
+        }
+      },
+      {
+        "fps": 30,
+        "scenario": "click",
+        "frames_per_pass": 31,
+        "measured_passes": 10,
+        "event_counts": {
+          "click": 1,
+          "move": 25
+        },
+        "discrete_events": [
+          "click"
+        ],
+        "repeat_consistent": true,
+        "recognition_ms": {
+          "p50": 0.0273,
+          "p95": 0.0286,
+          "samples": 310
+        }
+      },
+      {
+        "fps": 30,
+        "scenario": "double_click",
+        "frames_per_pass": 31,
+        "measured_passes": 10,
+        "event_counts": {
+          "double_click": 1,
+          "move": 20
+        },
+        "discrete_events": [
+          "double_click"
+        ],
+        "repeat_consistent": true,
+        "recognition_ms": {
+          "p50": 0.0268,
+          "p95": 0.0279,
+          "samples": 310
+        }
+      },
+      {
+        "fps": 30,
+        "scenario": "drag",
+        "frames_per_pass": 55,
+        "measured_passes": 10,
+        "event_counts": {
+          "drag": 15,
+          "drag_end": 1,
+          "drag_start": 1,
+          "move": 18
+        },
+        "discrete_events": [
+          "drag_start",
+          "drag_end"
+        ],
+        "repeat_consistent": true,
+        "recognition_ms": {
+          "p50": 0.0269,
+          "p95": 0.0289,
+          "samples": 550
+        }
+      },
+      {
+        "fps": 60,
+        "scenario": "swipe_left",
+        "frames_per_pass": 73,
+        "measured_passes": 10,
+        "event_counts": {
+          "swipe_left": 1
+        },
+        "discrete_events": [
+          "swipe_left"
+        ],
+        "repeat_consistent": true,
+        "recognition_ms": {
+          "p50": 0.027,
+          "p95": 0.0283,
+          "samples": 730
+        }
+      },
+      {
+        "fps": 60,
+        "scenario": "swipe_right",
+        "frames_per_pass": 73,
+        "measured_passes": 10,
+        "event_counts": {
+          "swipe_right": 1
+        },
+        "discrete_events": [
+          "swipe_right"
+        ],
+        "repeat_consistent": true,
+        "recognition_ms": {
+          "p50": 0.0269,
+          "p95": 0.0282,
+          "samples": 730
+        }
+      },
+      {
+        "fps": 60,
+        "scenario": "swipe_up",
+        "frames_per_pass": 73,
+        "measured_passes": 10,
+        "event_counts": {
+          "swipe_up": 1
+        },
+        "discrete_events": [
+          "swipe_up"
+        ],
+        "repeat_consistent": true,
+        "recognition_ms": {
+          "p50": 0.0269,
+          "p95": 0.0282,
+          "samples": 730
+        }
+      },
+      {
+        "fps": 60,
+        "scenario": "swipe_down",
+        "frames_per_pass": 73,
+        "measured_passes": 10,
+        "event_counts": {
+          "swipe_down": 1
+        },
+        "discrete_events": [
+          "swipe_down"
+        ],
+        "repeat_consistent": true,
+        "recognition_ms": {
+          "p50": 0.0271,
+          "p95": 0.0289,
+          "samples": 730
+        }
+      },
+      {
+        "fps": 60,
+        "scenario": "click",
+        "frames_per_pass": 61,
+        "measured_passes": 10,
+        "event_counts": {
+          "click": 1,
+          "move": 51
+        },
+        "discrete_events": [
+          "click"
+        ],
+        "repeat_consistent": true,
+        "recognition_ms": {
+          "p50": 0.0271,
+          "p95": 0.0286,
+          "samples": 610
+        }
+      },
+      {
+        "fps": 60,
+        "scenario": "double_click",
+        "frames_per_pass": 61,
+        "measured_passes": 10,
+        "event_counts": {
+          "double_click": 1,
+          "move": 42
+        },
+        "discrete_events": [
+          "double_click"
+        ],
+        "repeat_consistent": true,
+        "recognition_ms": {
+          "p50": 0.0272,
+          "p95": 0.0292,
+          "samples": 610
+        }
+      },
+      {
+        "fps": 60,
+        "scenario": "drag",
+        "frames_per_pass": 109,
+        "measured_passes": 10,
+        "event_counts": {
+          "drag": 32,
+          "drag_end": 1,
+          "drag_start": 1,
+          "move": 36
+        },
+        "discrete_events": [
+          "drag_start",
+          "drag_end"
+        ],
+        "repeat_consistent": true,
+        "recognition_ms": {
+          "p50": 0.0271,
+          "p95": 0.0293,
+          "samples": 1090
+        }
+      }
+    ],
+    "all_scenarios_fps_consistent": true,
+    "rotation_scale_cases": [
+      {
+        "rotation_degrees": 0,
+        "palm_scale": 0.06,
+        "pointer_move_detected": true
+      },
+      {
+        "rotation_degrees": 90,
+        "palm_scale": 0.06,
+        "pointer_move_detected": true
+      },
+      {
+        "rotation_degrees": 180,
+        "palm_scale": 0.06,
+        "pointer_move_detected": true
+      },
+      {
+        "rotation_degrees": 270,
+        "palm_scale": 0.06,
+        "pointer_move_detected": true
+      },
+      {
+        "rotation_degrees": 0,
+        "palm_scale": 0.16,
+        "pointer_move_detected": true
+      },
+      {
+        "rotation_degrees": 90,
+        "palm_scale": 0.16,
+        "pointer_move_detected": true
+      },
+      {
+        "rotation_degrees": 180,
+        "palm_scale": 0.16,
+        "pointer_move_detected": true
+      },
+      {
+        "rotation_degrees": 270,
+        "palm_scale": 0.16,
+        "pointer_move_detected": true
+      },
+      {
+        "rotation_degrees": 0,
+        "palm_scale": 0.3,
+        "pointer_move_detected": true
+      },
+      {
+        "rotation_degrees": 90,
+        "palm_scale": 0.3,
+        "pointer_move_detected": true
+      },
+      {
+        "rotation_degrees": 180,
+        "palm_scale": 0.3,
+        "pointer_move_detected": true
+      },
+      {
+        "rotation_degrees": 270,
+        "palm_scale": 0.3,
+        "pointer_move_detected": true
+      }
+    ],
+    "pointer_cases_passed": 12,
+    "pointer_cases_total": 12
+  },
+  "legacy": {
+    "available": true,
+    "source": "legacy",
+    "fps_cases": [
+      {
+        "fps": 15,
+        "scenario": "swipe_left",
+        "frames_per_pass": 19,
+        "measured_passes": 10,
+        "event_counts": {
+          "swipe_left": 1
+        },
+        "discrete_events": [
+          "swipe_left"
+        ],
+        "repeat_consistent": true,
+        "recognition_ms": {
+          "p50": 0.0081,
+          "p95": 0.0107,
+          "samples": 190
+        }
+      },
+      {
+        "fps": 15,
+        "scenario": "swipe_right",
+        "frames_per_pass": 19,
+        "measured_passes": 10,
+        "event_counts": {
+          "swipe_right": 1
+        },
+        "discrete_events": [
+          "swipe_right"
+        ],
+        "repeat_consistent": true,
+        "recognition_ms": {
+          "p50": 0.008,
+          "p95": 0.0104,
+          "samples": 190
+        }
+      },
+      {
+        "fps": 15,
+        "scenario": "swipe_up",
+        "frames_per_pass": 19,
+        "measured_passes": 10,
+        "event_counts": {
+          "swipe_up": 1
+        },
+        "discrete_events": [
+          "swipe_up"
+        ],
+        "repeat_consistent": true,
+        "recognition_ms": {
+          "p50": 0.0079,
+          "p95": 0.0103,
+          "samples": 190
+        }
+      },
+      {
+        "fps": 15,
+        "scenario": "swipe_down",
+        "frames_per_pass": 19,
+        "measured_passes": 10,
+        "event_counts": {
+          "swipe_down": 1
+        },
+        "discrete_events": [
+          "swipe_down"
+        ],
+        "repeat_consistent": true,
+        "recognition_ms": {
+          "p50": 0.0078,
+          "p95": 0.0098,
+          "samples": 190
+        }
+      },
+      {
+        "fps": 15,
+        "scenario": "click",
+        "frames_per_pass": 16,
+        "measured_passes": 10,
+        "event_counts": {
+          "click": 1,
+          "move": 2
+        },
+        "discrete_events": [
+          "click"
+        ],
+        "repeat_consistent": true,
+        "recognition_ms": {
+          "p50": 0.0063,
+          "p95": 0.008,
+          "samples": 160
+        }
+      },
+      {
+        "fps": 15,
+        "scenario": "double_click",
+        "frames_per_pass": 16,
+        "measured_passes": 10,
+        "event_counts": {
+          "double_click": 1,
+          "move": 6
+        },
+        "discrete_events": [
+          "double_click"
+        ],
+        "repeat_consistent": true,
+        "recognition_ms": {
+          "p50": 0.00655,
+          "p95": 0.0079,
+          "samples": 160
+        }
+      },
+      {
+        "fps": 15,
+        "scenario": "drag",
+        "frames_per_pass": 28,
+        "measured_passes": 10,
+        "event_counts": {
+          "drag": 1,
+          "drag_end": 1,
+          "drag_start": 1,
+          "move": 4
+        },
+        "discrete_events": [
+          "drag_start",
+          "drag_end"
+        ],
+        "repeat_consistent": true,
+        "recognition_ms": {
+          "p50": 0.0064,
+          "p95": 0.0083,
+          "samples": 280
+        }
+      },
+      {
+        "fps": 30,
+        "scenario": "swipe_left",
+        "frames_per_pass": 37,
+        "measured_passes": 10,
+        "event_counts": {
+          "swipe_left": 1
+        },
+        "discrete_events": [
+          "swipe_left"
+        ],
+        "repeat_consistent": true,
+        "recognition_ms": {
+          "p50": 0.0081,
+          "p95": 0.0097,
+          "samples": 370
+        }
+      },
+      {
+        "fps": 30,
+        "scenario": "swipe_right",
+        "frames_per_pass": 37,
+        "measured_passes": 10,
+        "event_counts": {
+          "swipe_right": 1
+        },
+        "discrete_events": [
+          "swipe_right"
+        ],
+        "repeat_consistent": true,
+        "recognition_ms": {
+          "p50": 0.0082,
+          "p95": 0.0095,
+          "samples": 370
+        }
+      },
+      {
+        "fps": 30,
+        "scenario": "swipe_up",
+        "frames_per_pass": 37,
+        "measured_passes": 10,
+        "event_counts": {
+          "swipe_up": 1
+        },
+        "discrete_events": [
+          "swipe_up"
+        ],
+        "repeat_consistent": true,
+        "recognition_ms": {
+          "p50": 0.0082,
+          "p95": 0.0094,
+          "samples": 370
+        }
+      },
+      {
+        "fps": 30,
+        "scenario": "swipe_down",
+        "frames_per_pass": 37,
+        "measured_passes": 10,
+        "event_counts": {
+          "swipe_down": 1
+        },
+        "discrete_events": [
+          "swipe_down"
+        ],
+        "repeat_consistent": true,
+        "recognition_ms": {
+          "p50": 0.00835,
+          "p95": 0.0098,
+          "samples": 370
+        }
+      },
+      {
+        "fps": 30,
+        "scenario": "click",
+        "frames_per_pass": 31,
+        "measured_passes": 10,
+        "event_counts": {
+          "click": 1,
+          "move": 5
+        },
+        "discrete_events": [
+          "click"
+        ],
+        "repeat_consistent": true,
+        "recognition_ms": {
+          "p50": 0.00635,
+          "p95": 0.0079,
+          "samples": 310
+        }
+      },
+      {
+        "fps": 30,
+        "scenario": "double_click",
+        "frames_per_pass": 31,
+        "measured_passes": 10,
+        "event_counts": {
+          "double_click": 1,
+          "move": 12
+        },
+        "discrete_events": [
+          "double_click"
+        ],
+        "repeat_consistent": true,
+        "recognition_ms": {
+          "p50": 0.0066,
+          "p95": 0.008,
+          "samples": 310
+        }
+      },
+      {
+        "fps": 30,
+        "scenario": "drag",
+        "frames_per_pass": 55,
+        "measured_passes": 10,
+        "event_counts": {
+          "drag": 4,
+          "drag_end": 1,
+          "drag_start": 1,
+          "move": 8
+        },
+        "discrete_events": [
+          "drag_start",
+          "drag_end"
+        ],
+        "repeat_consistent": true,
+        "recognition_ms": {
+          "p50": 0.0063,
+          "p95": 0.0085,
+          "samples": 550
+        }
+      },
+      {
+        "fps": 60,
+        "scenario": "swipe_left",
+        "frames_per_pass": 73,
+        "measured_passes": 10,
+        "event_counts": {
+          "swipe_left": 2
+        },
+        "discrete_events": [
+          "swipe_left",
+          "swipe_left"
+        ],
+        "repeat_consistent": true,
+        "recognition_ms": {
+          "p50": 0.0077,
+          "p95": 0.0097,
+          "samples": 730
+        }
+      },
+      {
+        "fps": 60,
+        "scenario": "swipe_right",
+        "frames_per_pass": 73,
+        "measured_passes": 10,
+        "event_counts": {
+          "swipe_right": 2
+        },
+        "discrete_events": [
+          "swipe_right",
+          "swipe_right"
+        ],
+        "repeat_consistent": true,
+        "recognition_ms": {
+          "p50": 0.0078,
+          "p95": 0.0099,
+          "samples": 730
+        }
+      },
+      {
+        "fps": 60,
+        "scenario": "swipe_up",
+        "frames_per_pass": 73,
+        "measured_passes": 10,
+        "event_counts": {
+          "swipe_up": 2
+        },
+        "discrete_events": [
+          "swipe_up",
+          "swipe_up"
+        ],
+        "repeat_consistent": true,
+        "recognition_ms": {
+          "p50": 0.0079,
+          "p95": 0.0101,
+          "samples": 730
+        }
+      },
+      {
+        "fps": 60,
+        "scenario": "swipe_down",
+        "frames_per_pass": 73,
+        "measured_passes": 10,
+        "event_counts": {
+          "swipe_down": 2
+        },
+        "discrete_events": [
+          "swipe_down",
+          "swipe_down"
+        ],
+        "repeat_consistent": true,
+        "recognition_ms": {
+          "p50": 0.0077,
+          "p95": 0.0096,
+          "samples": 730
+        }
+      },
+      {
+        "fps": 60,
+        "scenario": "click",
+        "frames_per_pass": 61,
+        "measured_passes": 10,
+        "event_counts": {
+          "click": 1,
+          "move": 13
+        },
+        "discrete_events": [
+          "click"
+        ],
+        "repeat_consistent": true,
+        "recognition_ms": {
+          "p50": 0.0065,
+          "p95": 0.0082,
+          "samples": 610
+        }
+      },
+      {
+        "fps": 60,
+        "scenario": "double_click",
+        "frames_per_pass": 61,
+        "measured_passes": 10,
+        "event_counts": {
+          "double_click": 1,
+          "move": 25
+        },
+        "discrete_events": [
+          "double_click"
+        ],
+        "repeat_consistent": true,
+        "recognition_ms": {
+          "p50": 0.0065,
+          "p95": 0.008,
+          "samples": 610
+        }
+      },
+      {
+        "fps": 60,
+        "scenario": "drag",
+        "frames_per_pass": 109,
+        "measured_passes": 10,
+        "event_counts": {
+          "drag": 10,
+          "drag_end": 1,
+          "drag_start": 1,
+          "move": 17
+        },
+        "discrete_events": [
+          "drag_start",
+          "drag_end"
+        ],
+        "repeat_consistent": true,
+        "recognition_ms": {
+          "p50": 0.0063,
+          "p95": 0.0085,
+          "samples": 1090
+        }
+      }
+    ],
+    "all_scenarios_fps_consistent": false,
+    "rotation_scale_cases": [
+      {
+        "rotation_degrees": 0,
+        "palm_scale": 0.06,
+        "pointer_move_detected": false
+      },
+      {
+        "rotation_degrees": 90,
+        "palm_scale": 0.06,
+        "pointer_move_detected": false
+      },
+      {
+        "rotation_degrees": 180,
+        "palm_scale": 0.06,
+        "pointer_move_detected": false
+      },
+      {
+        "rotation_degrees": 270,
+        "palm_scale": 0.06,
+        "pointer_move_detected": false
+      },
+      {
+        "rotation_degrees": 0,
+        "palm_scale": 0.16,
+        "pointer_move_detected": true
+      },
+      {
+        "rotation_degrees": 90,
+        "palm_scale": 0.16,
+        "pointer_move_detected": false
+      },
+      {
+        "rotation_degrees": 180,
+        "palm_scale": 0.16,
+        "pointer_move_detected": false
+      },
+      {
+        "rotation_degrees": 270,
+        "palm_scale": 0.16,
+        "pointer_move_detected": false
+      },
+      {
+        "rotation_degrees": 0,
+        "palm_scale": 0.3,
+        "pointer_move_detected": true
+      },
+      {
+        "rotation_degrees": 90,
+        "palm_scale": 0.3,
+        "pointer_move_detected": false
+      },
+      {
+        "rotation_degrees": 180,
+        "palm_scale": 0.3,
+        "pointer_move_detected": false
+      },
+      {
+        "rotation_degrees": 270,
+        "palm_scale": 0.3,
+        "pointer_move_detected": false
+      }
+    ],
+    "pointer_cases_passed": 2,
+    "pointer_cases_total": 12
+  }
+}

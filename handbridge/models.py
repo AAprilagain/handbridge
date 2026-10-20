@@ -1,0 +1,33 @@
+"""Dependency-free messages shared by capture, recognition and application layers."""
+
+from dataclasses import dataclass, field
+
+
+@dataclass(frozen=True)
+class Landmark:
+    x: float
+    y: float
+    z: float = 0.0
+
+
+@dataclass(frozen=True)
+class HandSample:
+    timestamp: float
+    landmarks: tuple[Landmark, ...]
+    handedness: str = "Unknown"
+
+
+@dataclass(frozen=True)
+class GestureEvent:
+    name: str
+    timestamp: float
+    data: dict = field(default_factory=dict)
+
+
+@dataclass(frozen=True)
+class RecognitionResult:
+    events: list[GestureEvent]
+    gesture: str = "none"
+    progress: float = 0.0
+    posture: str = "none"
+    cursor: tuple[float, float] | None = None

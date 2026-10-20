@@ -36,3 +36,20 @@ __pycache__/
 # 其他
 .DS_Store
 *.ipynb_checkpoints
+
+# Managed project tools and generated artifacts
+.venv/
+.tools/
+.uv-cache/
+.python/
+.pytest_cache/
+.ruff_cache/
+build/
+dist/
+artifacts/
+recordings/
+gesture_mappings.json
+.domain-test-tmp/
+.test-tmp*/
+.tmp-ui-*/
+pytest-cache-files-*/
