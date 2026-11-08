@@ -14,6 +14,7 @@ def synthetic_hand(timestamp, posture="pointer", *, x=.5, y=.7, pinch=None):
     extensions = {
         "pointer": (1, 0, 0, 0), "open": (1, 1, 1, 1),
         "fist": (0, 0, 0, 0), "thumbs_up": (0, 0, 0, 0),
+        "two_finger_scroll": (1, 1, 0, 0),
     }[posture]
     for finger, (mx, my) in enumerate(((-.4, -.9), (0, -1), (.35, -.9), (.65, -.75))):
         start = 5 + finger * 4
@@ -41,7 +42,7 @@ def demo_sample(t):
         return synthetic_hand(t, pinch=.1 if t < 4.9 else .6,
                               x=.394 + min(.30, max(0, t - 3.8) * .30), y=.788)
     if t < 7.2:
-        return synthetic_hand(t, "thumbs_up", y=.76 - .13 * sin((t - 5.2) * 3))
+        return synthetic_hand(t, "two_finger_scroll", y=.76 - .13 * sin((t - 5.2) * 3))
     if t < 8.6:
         return synthetic_hand(t, "open", x=.35 + min(.32, max(0, t - 7.5) * .85))
     if t < 9.3:

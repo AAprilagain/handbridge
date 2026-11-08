@@ -75,10 +75,84 @@ def application():
     return QApplication.instance() or QApplication([])
 
 
+@pytest.mark.parametrize("fps", [15, 30, 60])
+def test_practice_click_stays_on_target_while_fingers_bend(application, fps):
+    from test_recognition import bending_hand
+
+    from handbridge.practice import PracticeCanvas
+    from handbridge.recognition import GestureConfig, GestureRecognizer
+
+    canvas = PracticeCanvas()
+    canvas.resize(800, 500)
+    try:
+        # Place the extended index at the practice target (0.23, 0.29).
+        recognizer = GestureRecognizer(GestureConfig(smoothing=1))
+        for frame, ratio, bend in [(0, .8, 0), (1, .5, .01), (2, .1, .04),
+                                    (3, .1, .065), (4, .8, .065), (5, .8, .065)]:
+            sample = bending_hand(frame / fps, ratio, bend, x=.402, y=.6008)
+            result = recognizer.process(sample)
+            canvas.apply_result(result)
+            if frame == 3:
+                # Reference only: the previous unfiltered last-closed-midpoint
+                # rule would miss this target. This is not a real-user benchmark.
+                thumb, index = sample.landmarks[4], sample.landmarks[8]
+                old_x, old_y = recognizer._map((thumb.x + index.x) / 2,
+                                              (thumb.y + index.y) / 2)
+                assert abs(old_x - .23) * 800 + abs(old_y - .29) * 500 > 72
+        assert canvas.clicks == 1
+        assert canvas.cursor == pytest.approx((.23, .29))
+    finally:
+        canvas.close()
+
+
+def test_advanced_gestures_are_explicitly_enabled_and_saved(window):
+    assert not window.setting_advanced.isChecked()
+    assert window.spin_fields["scroll_hold"].value() == .2
+    window.setting_advanced.setChecked(True)
+    assert window.draft.advanced_gestures
+    assert window._save()
+    assert window.runtime.applied.advanced_gestures
+    assert window.store.load().advanced_gestures
+
+
+def test_swipe_readiness_feedback_is_distinct_from_disabled_rest(window):
+    window._on_result(RecognitionResult([], "open", posture="open"))
+    assert "扩展手势已关闭" in window.gesture_label.text()
+    window._on_result(RecognitionResult([], "swipe_prepare", .5, "open"))
+    assert "确认中" in window.gesture_label.text()
+    window._on_result(RecognitionResult([], "swipe_ready", 1, "open"))
+    assert "已就绪" in window.gesture_label.text()
+    assert window.progress.value() == 100
+
+
+def test_coalesced_swipe_event_is_visible_with_missing_mapping_hint(window):
+    result = RecognitionResult([GestureEvent("swipe_right", 1)], "swipe_ready", posture="open")
+    window._on_result(result)
+    assert "向右挥手" in window.gesture_label.text()
+    assert "未配置动作" in window.gesture_label.text()
+    window.settings.profiles["default"]["swipe_right"] = "hotkey_right"
+    window._on_result(result)
+    assert window.gesture_label.text() == "向右挥手"
+
+
+@pytest.mark.parametrize("event,pose,label", [("fist_open", "swipe_ready", "握拳 → 张掌"),
+                                             ("open_fist", "fist_ready", "张掌 → 握拳")])
+def test_open_close_feedback_and_missing_mapping_are_visible(window, event, pose, label):
+    result = RecognitionResult([GestureEvent(event, 1)], pose)
+    window._on_result(result)
+    assert label in window.gesture_label.text()
+    assert "未配置动作" in window.gesture_label.text()
+    window.settings.profiles["default"][event] = "press_space"
+    window._on_result(result)
+    assert window.gesture_label.text() == label
+
+
 @pytest.fixture
 def window(application, tmp_path):
     runtime = FakeRuntime()
-    widget = MainWindow(AppSettings(), SettingsStore(tmp_path / "settings.json"), runtime)
+    # Audio feedback is a real beep on Windows; a headless test run stays silent.
+    widget = MainWindow(AppSettings(audio_feedback=False),
+                        SettingsStore(tmp_path / "settings.json"), runtime)
     yield widget
     widget._dirty = False
     runtime.state = "stopped"

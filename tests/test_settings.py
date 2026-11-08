@@ -89,3 +89,47 @@ def test_failed_atomic_replace_keeps_original_and_cleans_temp(tmp_path, monkeypa
 def test_unknown_setting_rejected():
     with pytest.raises(ValueError, match="未知设置字段"):
         AppSettings.from_dict({"typo": True})
+
+
+def test_old_builtin_profiles_migrate_in_memory_without_touching_file(tmp_path):
+    from copy import deepcopy
+
+    from handbridge.profiles import DEFAULT_PROFILES, LEGACY_DEFAULT_PROFILES
+
+    payload = {"schema_version": 1, "scroll_hold": .6, "smoothing": .55,
+               "profiles": deepcopy(LEGACY_DEFAULT_PROFILES)}
+    path = tmp_path / "settings.json"
+    path.write_text(json.dumps(payload), encoding="utf-8")
+    original = path.read_bytes()
+    store = SettingsStore(path)
+    settings = store.load()
+    assert not store.last_error
+    assert settings.profiles == DEFAULT_PROFILES
+    assert settings.scroll_hold == .2 and settings.smoothing == .55
+    assert settings.gesture_rules_version == 2 and not settings.advanced_gestures
+    assert path.read_bytes() == original
+    store.save(settings)
+    assert store.load() == settings
+
+
+def test_migration_keeps_custom_profiles_and_user_scroll_duration():
+    from copy import deepcopy
+
+    from handbridge.profiles import LEGACY_DEFAULT_PROFILES
+
+    profiles = deepcopy(LEGACY_DEFAULT_PROFILES)
+    profiles["browser"]["click"] = "right_click"
+    profiles["custom"] = dict(profiles["browser"])
+    settings = AppSettings.from_dict({"profiles": profiles, "scroll_hold": .45})
+    assert settings.profiles["browser"] == profiles["browser"]
+    assert settings.profiles["custom"] == profiles["custom"]
+    assert settings.scroll_hold == .45
+    assert not settings.advanced_gestures
+
+
+@pytest.mark.parametrize("payload", [{"advanced_gestures": 1, "gesture_rules_version": 2},
+                                      {"gesture_rules_version": 3},
+                                      {"gesture_rules_version": True}])
+def test_invalid_interaction_settings_are_rejected(payload):
+    with pytest.raises(ValueError):
+        AppSettings.from_dict(payload)

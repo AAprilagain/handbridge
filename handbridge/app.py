@@ -13,6 +13,11 @@ def main(argv=None):
     import multiprocessing
 
     multiprocessing.freeze_support()
+    # Must run before the QApplication exists: Windows then reports physical
+    # pixels, so a normalized gesture coordinate means the same pixel it lands on.
+    from .dpi import enable_dpi_awareness
+
+    enable_dpi_awareness()
     parser = argparse.ArgumentParser(description="HandBridge 手势控制工作台")
     parser.add_argument("--smoke", action="store_true", help="不启用摄像头或桌面输入的界面检查")
     parser.add_argument("--demo", action="store_true", help="回放内置模拟关键点，禁止桌面输入")
@@ -24,7 +29,7 @@ def main(argv=None):
     parser.add_argument("--check-capture-process", action="store_true", help="检查模拟采集子进程，不访问摄像头")
     args = parser.parse_args(argv)
 
-    from PySide6.QtCore import QTimer
+    from PySide6.QtCore import QCoreApplication, QEvent, QTimer
     from PySide6.QtGui import QFont, QFontDatabase
     from PySide6.QtWidgets import QApplication
 
@@ -115,6 +120,12 @@ def main(argv=None):
         if hotkey:
             hotkey.close()
         window.runtime.stop()
+        window.runtime._poll_timer.stop()
+        # Destroy the widget tree while QApplication and the Qt libraries are
+        # still alive. Leaving the window/signal cycles to Python finalization
+        # can crash a frozen application after an otherwise successful replay.
+        window.deleteLater()
+        QCoreApplication.sendPostedEvents(None, QEvent.Type.DeferredDelete)
 
 
 if __name__ == "__main__":

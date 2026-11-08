@@ -15,7 +15,8 @@ from handbridge.settings import AppSettings, SettingsStore
 def edge_window(tmp_path):
     app = QApplication.instance() or QApplication([])
     runtime = FakeRuntime()
-    window = ui.MainWindow(AppSettings(), SettingsStore(tmp_path / "settings.json"), runtime)
+    window = ui.MainWindow(AppSettings(audio_feedback=False),
+                           SettingsStore(tmp_path / "settings.json"), runtime)
     yield window
     window._dirty = False
     runtime.state = "stopped"

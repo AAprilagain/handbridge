@@ -2,9 +2,12 @@
 
 from __future__ import annotations
 
+import sys
+import time
 from math import isfinite
 from threading import RLock
 
+from .dpi import to_pixels, virtual_screen
 from .models import GestureEvent
 from .profiles import ACTION_LABELS, GESTURE_LABELS, compatible_actions, parse_hotkey
 
@@ -51,7 +54,7 @@ class PyAutoGUIBackend:
         if self._api is None:
             import pyautogui
 
-            pyautogui.PAUSE = .005
+            pyautogui.PAUSE = 0
             # Retain PyAutoGUI's corner fail-safe for ordinary input.
             self._api = pyautogui
         return self._api
@@ -61,13 +64,15 @@ class PyAutoGUIBackend:
         width, height = api.size()
         # Keep the pointer off the corner fail-safe pixel during gesture mapping.
         api.moveTo(max(1, min(width - 2, round(x * (width - 1)))),
-                   max(1, min(height - 2, round(y * (height - 1)))))
+                   max(1, min(height - 2, round(y * (height - 1)))),
+                   _pause=False)
 
     def click(self, button: str = "left", clicks: int = 1) -> None:
-        self._get_api().click(button=button, clicks=clicks, interval=.08 if clicks > 1 else 0)
+        self._get_api().click(button=button, clicks=clicks, interval=.08 if clicks > 1 else 0,
+                              _pause=False)
 
     def mouse_down(self, button: str = "left") -> None:
-        self._get_api().mouseDown(button=button)
+        self._get_api().mouseDown(button=button, _pause=False)
 
     def mouse_up(self, button: str = "left") -> None:
         api = self._get_api()
@@ -75,29 +80,121 @@ class PyAutoGUIBackend:
         previous = api.FAILSAFE
         try:
             api.FAILSAFE = False
-            api.mouseUp(button=button)
+            api.mouseUp(button=button, _pause=False)
         finally:
             api.FAILSAFE = previous
 
     def scroll(self, amount: int) -> None:
-        self._get_api().scroll(amount)
+        self._get_api().scroll(amount, _pause=False)
 
     def key_down(self, key: str) -> None:
-        self._get_api().keyDown(key)
+        self._get_api().keyDown(key, _pause=False)
 
     def key_up(self, key: str) -> None:
         api = self._get_api()
         previous = api.FAILSAFE
         try:
             api.FAILSAFE = False
-            api.keyUp(key)
+            api.keyUp(key, _pause=False)
         finally:
             api.FAILSAFE = previous
 
 
+_BUTTON_FLAGS = {"left": (0x0002, 0x0004), "right": (0x0008, 0x0010), "middle": (0x0020, 0x0040)}
+_WHEEL_FLAG = 0x0800
+
+
+class WindowsBackend:
+    """Native pointer input for Windows.
+
+    PyAutoGUI sleeps between calls and runs a tween on every ``moveTo``; at 30 Hz
+    that consumed most of the frame budget and made event timing jitter. This
+    backend calls ``SetCursorPos``/``mouse_event`` directly, ignores repeat moves
+    to the same pixel, and still delegates key names to PyAutoGUI so the profile
+    vocabulary behaves exactly as before. Nothing is imported or touched at
+    construction time.
+    """
+
+    def __init__(self) -> None:
+        self._user32 = None
+        self._api = None
+        self._last: tuple[int, int] | None = None
+
+    def _win(self):
+        if self._user32 is None:
+            import ctypes
+
+            user32 = ctypes.windll.user32
+            user32.SetCursorPos.argtypes = [ctypes.c_int, ctypes.c_int]
+            user32.mouse_event.argtypes = [
+                ctypes.c_uint, ctypes.c_int, ctypes.c_int, ctypes.c_int, ctypes.c_void_p
+            ]
+            self._user32 = user32
+        return self._user32
+
+    def _keys(self):
+        if self._api is None:
+            import pyautogui
+
+            pyautogui.PAUSE = 0
+            self._api = pyautogui
+        return self._api
+
+    def _event(self, flag: int, data: int = 0) -> None:
+        self._win().mouse_event(flag, 0, 0, data, None)
+
+    def move(self, x: float, y: float) -> None:
+        # One pixel of margin keeps the pointer away from a fail-safe corner.
+        point = to_pixels(x, y, margin=1)
+        if point == self._last and self._cursor_point() == point:
+            return
+        self._last = point
+        self._win().SetCursorPos(*point)
+
+    def _cursor_point(self) -> tuple[int, int] | None:
+        import ctypes
+        from ctypes import wintypes
+
+        point = wintypes.POINT()
+        return (point.x, point.y) if self._win().GetCursorPos(ctypes.byref(point)) else None
+
+    def click(self, button: str = "left", clicks: int = 1) -> None:
+        down, up = _BUTTON_FLAGS.get(button, _BUTTON_FLAGS["left"])
+        count = max(1, int(clicks))
+        for index in range(count):
+            self._event(down)
+            self._event(up)
+            if index + 1 < count:
+                time.sleep(.05)
+        self._last = None
+
+    def mouse_down(self, button: str = "left") -> None:
+        self._event(_BUTTON_FLAGS.get(button, _BUTTON_FLAGS["left"])[0])
+
+    def mouse_up(self, button: str = "left") -> None:
+        self._event(_BUTTON_FLAGS.get(button, _BUTTON_FLAGS["left"])[1])
+
+    def scroll(self, amount: int) -> None:
+        if amount:
+            self._event(_WHEEL_FLAG, int(amount) * 120)
+
+    def key_down(self, key: str) -> None:
+        self._keys().keyDown(key, _pause=False)
+
+    def key_up(self, key: str) -> None:
+        self._keys().keyUp(key, _pause=False)
+
+
+def default_backend():
+    """Pick the lowest-latency backend available on this platform."""
+    if sys.platform == "win32":
+        return WindowsBackend()
+    return PyAutoGUIBackend()
+
+
 class ActionExecutor:
     def __init__(self, backend=None) -> None:
-        self.backend = backend if backend is not None else PyAutoGUIBackend()
+        self.backend = backend if backend is not None else default_backend()
         self.held_buttons: set[str] = set()
         self.held_keys: set[str] = set()
         self.profile_name: str | None = None
@@ -187,13 +284,19 @@ class ActionExecutor:
                         self.backend.mouse_up("left")
                         self.held_buttons.discard("left")
                 elif action in {"left_click", "right_click", "double_click"}:
-                    # Single clicks are emitted after the double-click window.
-                    # Restore the captured release position before clicking.
+                    # Restore the captured position before clicking so the click is
+                    # not displaced by frames that arrived in between.
                     position = self._coordinates(event.data)
                     if position is not None:
                         self.backend.move(*position)
-                    self.backend.click("right" if action == "right_click" else "left",
-                                       2 if action == "double_click" else 1)
+                    if action == "double_click":
+                        # A recognizer double tap already delivered the first click,
+                        # so only the remaining click is sent, at the same pixel.
+                        prior = event.data.get("prior", 0)
+                        prior = prior if type(prior) is int and prior >= 0 else 0
+                        self.backend.click("left", max(1, 2 - prior))
+                    else:
+                        self.backend.click("right" if action == "right_click" else "left", 1)
                 elif action == "scroll":
                     amount = event.data.get("amount", 0.)
                     if type(amount) not in (int, float) or not isfinite(amount):
@@ -218,3 +321,9 @@ class ActionExecutor:
                 self._release_all()
                 raise
             return ACTION_LABELS.get(action, action.removeprefix("hotkey:").upper())
+
+
+__all__ = [
+    "ActionExecutor", "PyAutoGUIBackend", "RecordingBackend", "WindowsBackend",
+    "default_backend", "virtual_screen",
+]

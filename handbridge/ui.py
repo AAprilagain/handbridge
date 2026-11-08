@@ -38,6 +38,7 @@ from PySide6.QtWidgets import (
 
 from .actions import compatible_actions
 from .calibration import CalibrationWizard
+from .feedback import AudioFeedback
 from .practice import PracticeCanvas
 from .profiles import (
     ACTION_LABELS,
@@ -49,6 +50,7 @@ from .profiles import (
     parse_hotkey,
 )
 from .settings import AppSettings, SettingsStore
+from .thresholds import suggest_thresholds
 
 STATE_LABELS = {
     "stopped": "● 已停止", "starting": "● 正在连接", "preview": "● 仅预览",
@@ -131,6 +133,7 @@ class MainWindow(QMainWindow):
         self._recording = False
         self._frame_pixmap = None
         self._active_profile_id = "default"
+        self.feedback = AudioFeedback(self.settings.audio_feedback)
         self.setWindowTitle("HandBridge · 让手势连接你的桌面")
         self.resize(1370, 870)
         self.setMinimumSize(1080, 720)
@@ -303,6 +306,11 @@ class MainWindow(QMainWindow):
         self.progress.setRange(0, 100)
         self.progress.setTextVisible(False)
         info.addWidget(self.progress)
+        # The pinch ratio next to its own thresholds answers "why did it not
+        # click?" without guessing: the numbers show whether the hand reached the
+        # threshold or flickered across it.
+        self.pinch_label = label("捏合比例 —", "eyebrow", True)
+        info.addWidget(self.pinch_label)
         self.action_label = label("开启预览，尝试伸出食指", "muted", True)
         info.addWidget(self.action_label)
         right.addWidget(frame)
@@ -367,7 +375,7 @@ class MainWindow(QMainWindow):
         layout.addWidget(label("练习模式 · 已关闭桌面输入", "notice"))
         frame, inner = card()
         row = QHBoxLayout()
-        row.addWidget(label("01 点击圆形目标    →    02 拖动方块    →    03 竖拇指滚动", "sectionTitle"))
+        row.addWidget(label("01 点击圆形目标    →    02 拖动方块    →    03 双指滚动", "sectionTitle"))
         row.addStretch()
         self.practice = PracticeCanvas()
         row.addWidget(button("重新练习", self.practice.reset))
@@ -400,8 +408,12 @@ class MainWindow(QMainWindow):
         self.setting_camera.currentIndexChanged.connect(self._settings_changed)
         self.setting_mirror = QCheckBox("启用镜像预览")
         self.setting_skeleton = QCheckBox("显示手部骨架")
+        self.setting_audio = QCheckBox("单击时播放提示音")
+        self.setting_advanced = QCheckBox("启用挥手 / 握拳开合（需在映射中配置动作）")
         self.setting_mirror.toggled.connect(self._settings_changed)
         self.setting_skeleton.toggled.connect(self._settings_changed)
+        self.setting_audio.toggled.connect(self._settings_changed)
+        self.setting_advanced.toggled.connect(self._settings_changed)
         self.hand_combo = QComboBox()
         for text, value in (("任意手", "Any"), ("左手", "Left"), ("右手", "Right")):
             self.hand_combo.addItem(text, value)
@@ -409,6 +421,8 @@ class MainWindow(QMainWindow):
         form.addRow("视频来源", self.setting_camera)
         form.addRow("镜像", self.setting_mirror)
         form.addRow("叠加显示", self.setting_skeleton)
+        form.addRow("声音反馈", self.setting_audio)
+        form.addRow("扩展手势", self.setting_advanced)
         form.addRow("惯用手", self.hand_combo)
         inner.addLayout(form)
         inner.addWidget(button("启动首次校准向导", self._calibrate))
@@ -425,19 +439,23 @@ class MainWindow(QMainWindow):
             ("pinch_open", "捏合松开阈值", 0.10, 1.0, 0.01, ""),
             ("drag_hold", "拖拽保持", 0.2, 2.0, 0.05, " 秒"),
             ("double_click_interval", "双击间隔", 0.15, 0.8, 0.05, " 秒"),
-            ("scroll_hold", "竖拇指滚动保持", 0.1, 1.5, 0.05, " 秒"),
+            ("click_snap", "双击落点吸附半径", 0.005, 0.2, 0.005, ""),
+            ("scroll_hold", "双指滚动确认", 0.1, 1.5, 0.05, " 秒"),
             ("scroll_sensitivity", "滚动灵敏度", 1.0, 80.0, 1.0, ""),
         )
         for key, text, minimum, maximum, step, suffix in field_specs:
             spin = QDoubleSpinBox()
             spin.setRange(minimum, maximum)
             spin.setSingleStep(step)
+            if step < .01:
+                spin.setDecimals(3)
             spin.setSuffix(suffix)
             spin.valueChanged.connect(self._settings_changed)
             self.spin_fields[key] = spin
             form.addRow(text, spin)
         inner.addLayout(form)
         inner.addWidget(label("松开阈值应大于闭合阈值；两个阈值之间的缓冲可减少临界抖动。", "muted", True))
+        inner.addWidget(button("用最近的手型建议阈值", self._suggest_thresholds))
         grid.addWidget(frame, 0, 1)
         frame, inner = card("手部活动区域")
         form = QFormLayout()
@@ -454,7 +472,7 @@ class MainWindow(QMainWindow):
         grid.addWidget(frame, 1, 0)
         frame, inner = card("使用提示")
         inner.addWidget(label("全局暂停\nCtrl + Alt + Space", "metric", True))
-        inner.addWidget(label("• 食指伸出：移动光标\n• 拇指与食指短捏合：单击\n• 持续捏合：拖拽，松开释放\n• 竖拇指保持后上下移动：滚动\n• 张掌挥动：方向手势", "muted", True))
+        inner.addWidget(label("• 先伸食指定位，再短捏合：单击\n• 持续捏合：拖拽，松开释放\n• 食指与中指伸出，拇指远离：保持后上下移动手掌滚动\n• 握拳与张掌各保持约 0.2 秒后切换：开合动作\n• 挥手 / 开合需开启扩展并配置动作；握拳不区分拇指位置", "muted", True))
         inner.addWidget(label("桌面控制始终需要你在控制台明确开启；切换页面后会回到预览。", "muted", True))
         inner.addStretch()
         grid.addWidget(frame, 1, 1)
@@ -524,6 +542,8 @@ class MainWindow(QMainWindow):
             self.hand_metric.setText("手部：等待画面")
             self.fps_metric.setText("处理帧率  —")
             self.latency_metric.setText("处理延迟  —")
+            close, open_ = self.settings.pinch_close, self.settings.pinch_open
+            self.pinch_label.setText(f"捏合比例 —　阈值 {close:.2f} / {open_:.2f}")
             if self._closing:
                 QTimer.singleShot(0, self.close)
         if state == "error" and self._closing:
@@ -541,12 +561,51 @@ class MainWindow(QMainWindow):
     def _on_result(self, result):
         name = GESTURE_LABELS.get(result.gesture, {
             "none": "等待手势", "pinch": "捏合保持", "scroll_ready": "准备滚动",
-            "pinch_pending": "捏合保持", "scroll_pending": "滚动准备",
-            "click_pending": "等待双击判断",
+            "rest": "已取消 · 休息", "fist": "休息 · 握拳", "open": "休息 · 张掌",
+            "middle_scroll": "休息 · 单中指",
+            "neutral": "等待明确手势", "pointer": "先伸食指定位",
+            "two_finger_scroll": "双指姿态 · 等待确认",
+            "swipe_prepare": "张掌确认中 · 请保持",
+            "swipe_ready": "张掌已就绪 · 可挥手或握拳",
+            "swipe_uncertain": "张掌不稳定 · 请伸展手指",
+            "fist_prepare": "握拳确认中 · 请保持",
+            "fist_ready": "握拳已确认 · 张掌可触发开合动作",
+            "transition_wait": "手型过渡中 · 请完成握拳或张掌",
         }.get(result.gesture, "识别中"))
+        if result.gesture == "open" and not self.settings.advanced_gestures:
+            name = "休息 · 张掌（扩展手势已关闭）"
+        # Discrete events survive UI frame coalescing even when the latest
+        # displayed frame has already returned to the ready pose.
+        shortcut_ids = {"swipe_left", "swipe_right", "swipe_up", "swipe_down",
+                        "fist_open", "open_fist"}
+        shortcut = next((event for event in reversed(result.events)
+                         if event.name in shortcut_ids), None)
+        if shortcut is not None:
+            name = GESTURE_LABELS.get(shortcut.name, name)
+        shortcut_name = shortcut.name if shortcut is not None else result.gesture
+        if shortcut_name in shortcut_ids:
+            mapping = self.settings.profiles.get(self._active_profile_id,
+                                                 self.settings.profiles["default"])
+            if mapping.get(shortcut_name, "do_nothing") == "do_nothing":
+                name += " · 当前方案未配置动作"
         self.gesture_label.setText(name)
         self.practice_gesture.setText(name)
         self.progress.setValue(int(max(0, min(1, result.progress)) * 100))
+        ratio = getattr(result, "pinch_ratio", None)
+        close, open_ = self.settings.pinch_close, self.settings.pinch_open
+        if ratio is None:
+            self.pinch_label.setText(f"捏合比例 —　阈值 {close:.2f} / {open_:.2f}")
+        else:
+            zone = "闭合" if ratio < close else ("张开" if ratio > open_ else "缓冲带")
+            self.pinch_label.setText(f"捏合 {ratio:.2f} · {zone}　阈值 {close:.2f} / {open_:.2f}")
+        # Only live control is acknowledged audibly: replay and synthetic results
+        # must stay silent, and a stopped session must not beep.
+        if self.runtime.state in ("preview", "controlling") and not self.runtime.replay_active:
+            for event in result.events:
+                if event.name in ("click", "double_click"):
+                    self.feedback.play(event.name)
+                elif event.name == "drag_start":
+                    self.feedback.play("click")
         self.hand_metric.setText("手部：已检测" if result.cursor is not None or result.posture != "none" else "手部：未检测")
         if self.pages.currentIndex() == 2:
             self.practice.apply_result(result)
@@ -565,8 +624,12 @@ class MainWindow(QMainWindow):
     def _on_metrics(self, metrics):
         fps = metrics.get("fps", metrics.get("processing_fps", 0))
         latency = metrics.get("latency_ms", metrics.get("processing_ms", 0))
+        p95 = metrics.get("p95_ms")
         self.fps_metric.setText(f"处理帧率  {fps:.1f} FPS")
-        self.latency_metric.setText(f"处理延迟  {latency:.0f} ms")
+        self.latency_metric.setText(
+            f"处理延迟  {latency:.0f} ms" if p95 is None else
+            f"处理延迟  {latency:.0f} ms · p95 {p95:.0f} ms"
+        )
 
     def _on_profile(self, profile, title):
         self._active_profile_id = profile
@@ -596,6 +659,8 @@ class MainWindow(QMainWindow):
         self.skeleton_check.setChecked(values.show_skeleton)
         self.setting_mirror.setChecked(values.mirror)
         self.setting_skeleton.setChecked(values.show_skeleton)
+        self.setting_audio.setChecked(values.audio_feedback)
+        self.setting_advanced.setChecked(values.advanced_gestures)
         self.hand_combo.setCurrentIndex(max(0, self.hand_combo.findData(values.dominant_hand)))
         self.profile_mode.setCurrentIndex(max(0, self.profile_mode.findData(values.profile_mode)))
         for key, spin in self.spin_fields.items():
@@ -686,6 +751,8 @@ class MainWindow(QMainWindow):
         self.draft.camera_index = self.setting_camera.currentData()
         self.draft.mirror = self.setting_mirror.isChecked()
         self.draft.show_skeleton = self.setting_skeleton.isChecked()
+        self.draft.audio_feedback = self.setting_audio.isChecked()
+        self.draft.advanced_gestures = self.setting_advanced.isChecked()
         self.draft.dominant_hand = self.hand_combo.currentData()
         self.draft.movement_rect = tuple(spin.value() for spin in self.rect_fields)
         for key, spin in self.spin_fields.items():
@@ -730,6 +797,7 @@ class MainWindow(QMainWindow):
             self.store.save(candidate)
             self.runtime.apply_settings(candidate)
             self.settings = deepcopy(candidate)
+            self.feedback.enabled = self.settings.audio_feedback
             success = True
         except (OSError, ValueError) as error:
             for key in changes:
@@ -738,6 +806,20 @@ class MainWindow(QMainWindow):
             QMessageBox.warning(self, "无法应用设置", str(error))
         self._mark_dirty()
         return success
+
+    def _suggest_thresholds(self):
+        """Derive the hysteresis pair from the hand seen during this preview."""
+        samples = list(getattr(self.runtime, "recent_ratios", ()))[-400:]
+        suggestion = suggest_thresholds(samples)
+        if suggestion is None:
+            self.notice.setText(
+                "样本不足或捏合/张开的分布太接近。保持预览，先张开手掌、再捏紧几次，然后重试。"
+            )
+            return
+        close, open_ = suggestion
+        self.spin_fields["pinch_close"].setValue(close)
+        self.spin_fields["pinch_open"].setValue(open_)
+        self.notice.setText(f"已按最近手型填入 {close:.2f} / {open_:.2f}，保存后生效。")
 
     def _save(self):
         if self.draft.pinch_open <= self.draft.pinch_close:
@@ -752,6 +834,7 @@ class MainWindow(QMainWindow):
             self.store.save(candidate)
             self.runtime.apply_settings(candidate)
             self.settings = deepcopy(candidate)
+            self.feedback.enabled = self.settings.audio_feedback
             self._refresh_profiles()
             self._mark_dirty()
             self.notice.setText("设置已保存并应用。控制桌面前，请在练习场确认手势。")

@@ -61,7 +61,7 @@ class PracticeCanvas(QWidget):
                         self.box = QPointF(*event_cursor)
                     if 0.62 <= self.box.x() <= 0.86 and 0.38 <= self.box.y() <= 0.68:
                         self.drops += 1
-                        self.feedback = "拖放成功！试试竖起拇指后上下移动"
+                        self.feedback = "拖放成功！试试伸出食指与中指，再上下移动手掌"
                     else:
                         self.feedback = "已松开，可再次拖动方块"
                 self.dragging = False

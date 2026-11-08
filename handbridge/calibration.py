@@ -82,7 +82,7 @@ class CalibrationWizard(QWizard):
 
         page = QWizardPage()
         page.setTitle("03  试试移动与捏合")
-        page.setSubTitle("伸出食指移动光标；拇指与食指短暂捏合后松开即可单击。长按捏合进入拖拽。")
+        page.setSubTitle("先伸食指定位，再捏合单击或长按拖拽。伸出食指与中指可滚动；张掌或握拳休息。")
         layout = QVBoxLayout(page)
         self.gesture_label = QLabel("等待识别手部…")
         self.gesture_label.setObjectName("gesture")

@@ -79,3 +79,16 @@ def test_profiles_reject_parameter_mismatch():
         validate_profiles({"default": {"swipe_left": "mouse_move"}})
     with pytest.raises(ValueError):
         validate_profiles({"default": {"drag": "hotkey:ctrl+x"}})
+
+
+def test_builtin_profiles_share_core_controls_and_disable_shortcuts():
+    for mapping in DEFAULT_PROFILES.values():
+        assert mapping["click"] == "left_click"
+        assert mapping["double_click"] == "double_click"
+        assert mapping["drag_start"] == "mouse_down_left"
+        assert mapping["drag"] == "mouse_drag"
+        assert mapping["drag_end"] == "mouse_up_left"
+        assert mapping["scroll"] == "scroll"
+        assert all(mapping[name] == "do_nothing" for name in (
+            "swipe_left", "swipe_right", "swipe_up", "swipe_down", "fist_open", "open_fist",
+        ))

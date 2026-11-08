@@ -31,3 +31,7 @@ class RecognitionResult:
     progress: float = 0.0
     posture: str = "none"
     cursor: tuple[float, float] | None = None
+    # Normalized thumb-to-index distance for this frame, reported only while a
+    # hand posture was measurable. The UI plots it against the thresholds so
+    # users can see "why it did not click" instead of guessing.
+    pinch_ratio: float | None = None

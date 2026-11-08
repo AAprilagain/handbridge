@@ -31,13 +31,13 @@ GESTURE_LABELS = {
     "drag_start": "捏合保持 · 开始拖拽",
     "drag": "捏合移动 · 拖拽",
     "drag_end": "松开捏合 · 结束拖拽",
-    "scroll": "竖拇指 / 中指 · 滚动",
+    "scroll": "食指与中指伸出 · 滚动",
     "swipe_left": "向左挥手",
     "swipe_right": "向右挥手",
     "swipe_up": "向上挥手",
     "swipe_down": "向下挥手",
-    "fist_open": "握拳后张开",
-    "open_fist": "张开后握拳",
+    "fist_open": "握拳 → 张掌",
+    "open_fist": "张掌 → 握拳",
 }
 
 ACTION_LABELS = {
@@ -74,7 +74,7 @@ _BASE = {
     "swipe_up": "hotkey_up", "swipe_down": "hotkey_down",
     "fist_open": "press_f", "open_fist": "press_esc",
 }
-DEFAULT_PROFILES = {
+LEGACY_DEFAULT_PROFILES = {
     "default": dict(_BASE),
     "browser": dict(_BASE, swipe_left="hotkey_alt_left", swipe_right="hotkey_alt_right",
                     fist_open="do_nothing", open_fist="do_nothing"),
@@ -87,6 +87,14 @@ DEFAULT_PROFILES = {
                 drag_end="do_nothing", scroll="do_nothing", swipe_left="hotkey_down",
                 swipe_right="hotkey_down", swipe_up="hotkey_down", swipe_down="hotkey_down",
                 fist_open="press_f5"),
+}
+
+# Core mouse operations have the same meaning in every built-in application.
+# Optional shortcuts require both explicit opt-in and an action mapping.
+DEFAULT_PROFILES = {
+    name: dict(_BASE, **{gesture: "do_nothing" for gesture in (
+        "swipe_left", "swipe_right", "swipe_up", "swipe_down", "fist_open", "open_fist",
+    )}) for name in PROFILE_LABELS
 }
 
 LEGACY_GESTURES = {

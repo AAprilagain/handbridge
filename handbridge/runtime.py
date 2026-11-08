@@ -89,6 +89,9 @@ class GestureRuntime(QObject):
         self._window_provider = window_provider or active_window_title
         self._resolver = ProfileResolver()
         self._recorder = None
+        # Recent normalized pinch ratios: the dashboard plots them against the
+        # thresholds and the settings page can suggest a pair from them.
+        self.recent_ratios: deque = deque(maxlen=900)
         self._poll_timer = QTimer(self)
         self._poll_timer.setInterval(33)
         self._poll_timer.timeout.connect(self._poll)
@@ -109,6 +112,7 @@ class GestureRuntime(QObject):
             self._session = session
             self.replay_active = False
             self._control = False
+            self.recent_ratios.clear()
             self._set_state("starting")
             session.thread = threading.Thread(
                 target=self._live_worker, args=(session,), name=f"gesture-{session.number}",
@@ -325,6 +329,8 @@ class GestureRuntime(QObject):
                     frame = frame.copy()
                 sample = tracker.process(frame, timestamp)
                 result = recognizer.process(sample)
+                if result.pinch_ratio is not None:
+                    self.recent_ratios.append(result.pinch_ratio)
                 now = time.perf_counter()
                 if now - last_profile_check >= .2:
                     title = self._window_provider()
@@ -452,7 +458,7 @@ class GestureRuntime(QObject):
                 continuous = [event for event in result.events if event.name in ("move", "drag")]
                 result = RecognitionResult(
                     discrete + continuous, result.gesture, result.progress,
-                    result.posture, result.cursor,
+                    result.posture, result.cursor, result.pinch_ratio,
                 )
             if session.ready and self.state == "starting":
                 self._set_state("preview")

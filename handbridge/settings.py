@@ -12,7 +12,12 @@ from dataclasses import asdict, dataclass, field, fields
 from datetime import datetime, timezone
 from pathlib import Path
 
-from .profiles import DEFAULT_PROFILES, migrate_legacy_profiles, validate_profiles
+from .profiles import (
+    DEFAULT_PROFILES,
+    LEGACY_DEFAULT_PROFILES,
+    migrate_legacy_profiles,
+    validate_profiles,
+)
 
 
 @dataclass
@@ -26,24 +31,31 @@ class AppSettings:
     pinch_open: float = .38
     drag_hold: float = .65
     double_click_interval: float = .3
-    scroll_hold: float = .6
+    click_snap: float = .02
+    scroll_hold: float = .2
+    advanced_gestures: bool = False
+    gesture_rules_version: int = 2
     scroll_sensitivity: float = 12.
     dominant_hand: str = "Any"
     profile_mode: str = "auto"
     locked_profile: str = "default"
     tracker_backend: str = "tasks"
     calibrated: bool = False
+    audio_feedback: bool = True
     profiles: dict = field(default_factory=lambda: deepcopy(DEFAULT_PROFILES))
 
     def validate(self) -> AppSettings:
         if type(self.camera_index) is not int or not 0 <= self.camera_index <= 32:
             raise ValueError("摄像头编号必须是 0 至 32 的整数")
-        for name in ("mirror", "show_skeleton", "calibrated"):
+        for name in ("mirror", "show_skeleton", "calibrated", "audio_feedback", "advanced_gestures"):
             if type(getattr(self, name)) is not bool:
                 raise ValueError(f"{name} 必须为布尔值")
+        if type(self.gesture_rules_version) is not int or self.gesture_rules_version != 2:
+            raise ValueError("不支持此手势规则版本")
         bounds = {
             "smoothing": (.01, 1.), "pinch_close": (.01, 1.), "pinch_open": (.02, 2.),
             "drag_hold": (.1, 5.), "double_click_interval": (.1, 1.),
+            "click_snap": (.002, .25),
             "scroll_hold": (.1, 5.), "scroll_sensitivity": (.1, 100.),
         }
         for name, (minimum, maximum) in bounds.items():
@@ -82,7 +94,21 @@ class AppSettings:
         unknown = set(payload) - known - {"schema_version"}
         if unknown:
             raise ValueError("未知设置字段: " + ", ".join(sorted(unknown)))
-        return cls(**{key: value for key, value in payload.items() if key in known}).validate()
+        values = {key: deepcopy(value) for key, value in payload.items() if key in known}
+        rules = payload.get("gesture_rules_version", 1)
+        if type(rules) is not int or rules not in (1, 2):
+            raise ValueError("不支持此手势规则版本")
+        if rules == 1:
+            values["gesture_rules_version"] = 2
+            values["advanced_gestures"] = False
+            if values.get("scroll_hold") == .6:
+                values["scroll_hold"] = .2
+            profiles = values.get("profiles")
+            if isinstance(profiles, dict):
+                for name, old in LEGACY_DEFAULT_PROFILES.items():
+                    if profiles.get(name) == old:
+                        profiles[name] = deepcopy(DEFAULT_PROFILES[name])
+        return cls(**values).validate()
 
 
 class SettingsStore:

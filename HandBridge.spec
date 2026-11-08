@@ -17,6 +17,9 @@ analysis = Analysis(
     noarchive=False,
 )
 pyz = PYZ(analysis.pure)
+# Qt uses the Windows ICU API; a Conda ICU with the same DLL name may be
+# discovered on PATH but exports incompatible, version-suffixed symbols.
+analysis.binaries = [item for item in analysis.binaries if item[0].lower() != "icuuc.dll"]
 exe = EXE(pyz, analysis.scripts, [], exclude_binaries=True, name="HandBridge",
           debug=False, strip=False, upx=False, console=False)
 collection = COLLECT(exe, analysis.binaries, analysis.datas,

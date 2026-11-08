@@ -120,7 +120,7 @@ def test_pointing_actions_restore_captured_position(gesture, action, input_event
     assert backend.events[-2:] == [("move", .2, .3), input_event]
 
 
-def test_delayed_click_uses_release_position_before_next_move():
+def test_click_uses_release_position_before_next_move():
     backend = RecordingBackend()
     executor = ActionExecutor(backend)
     profile = DEFAULT_PROFILES["default"]
@@ -129,6 +129,27 @@ def test_delayed_click_uses_release_position_before_next_move():
     executor.execute(event("move", x=.9, y=.9), profile)
     assert backend.events == [("move", .7, .8), ("move", .2, .3),
                               ("click", "left", 1), ("move", .9, .9)]
+
+
+def test_double_click_after_a_delivered_click_sends_only_the_missing_click():
+    backend = RecordingBackend()
+    executor = ActionExecutor(backend)
+    # The recognizer already clicked once for the first tap; the second tap snaps
+    # to that pixel, so the system can coalesce the pair into a double click.
+    executor.execute(event("double_click", x=.2, y=.3, prior=1), {"double_click": "double_click"})
+    assert backend.events == [("move", .2, .3), ("click", "left", 1)]
+
+
+def test_default_backend_choice_has_no_import_side_effects():
+    import sys
+
+    from handbridge.actions import WindowsBackend, default_backend
+
+    native = WindowsBackend()
+    assert native._user32 is None and native._api is None
+    chosen = default_backend()
+    assert isinstance(chosen, WindowsBackend if sys.platform == "win32" else PyAutoGUIBackend)
+    assert getattr(chosen, "_user32", None) is None
 
 
 def test_pointing_actions_without_coordinates_keep_legacy_compatibility():

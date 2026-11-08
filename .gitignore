@@ -53,3 +53,9 @@ gesture_mappings.json
 .test-tmp*/
 .tmp-ui-*/
 pytest-cache-files-*/
+
+# Local implementation notes and generated presentation material
+docs/
+scripts/render_demo.py
+*.exe
+*.zip

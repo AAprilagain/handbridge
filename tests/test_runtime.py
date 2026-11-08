@@ -249,6 +249,128 @@ def test_pausing_stopping_or_changing_profile_releases_drag(make_runtime, operat
         assert not harness.captures[-1].released
 
 
+@pytest.mark.parametrize("stage", ["prepare", "pinch", "drag"])
+def test_pause_replaces_real_recognizer_and_drops_locked_position(make_runtime, monkeypatch, stage):
+    from test_recognition import bending_hand
+
+    from handbridge.recognition import GestureRecognizer
+
+    current = [bending_hand(0, .8)]
+    instances = []
+
+    class LandmarkTracker(FakeTracker):
+        def process(self, frame, timestamp):
+            return current[0]
+
+    harness = make_runtime(tracker_factory=LandmarkTracker)
+
+    def create(config):
+        recognizer = GestureRecognizer(config)
+        instances.append(recognizer)
+        return recognizer
+
+    monkeypatch.setattr(runtime_module, "GestureRecognizer", create)
+    harness.start()
+    before = len(instances)
+    harness.runtime.set_control_enabled(True)
+    spin_until(lambda: len(instances) > before)
+    spin_until(lambda: instances[-1]._last_move is not None)
+    current[0] = bending_hand(.03, .5, .01)
+    spin_until(lambda: instances[-1]._prepare_cursor is not None)
+    if stage != "prepare":
+        current[0] = bending_hand(.06, .1, .02)
+        spin_until(lambda: instances[-1]._pinch_cursor is not None)
+    if stage == "drag":
+        current[0] = bending_hand(.71, .1, .03)
+        spin_until(lambda: "left" in harness.executor.held_buttons)
+    before = len(instances)
+    harness.runtime.pause()
+    spin_until(lambda: len(instances) > before)
+    assert instances[-1]._prepare_cursor is None
+    assert not harness.executor.held_buttons
+    assert not any(event[0] == "click" for event in harness.backend.events)
+    if stage == "drag":
+        assert harness.backend.events[-1] == ("mouse_up", "left")
+
+
+def test_saved_advanced_setting_reaches_real_swipe_and_action_backend(make_runtime, monkeypatch):
+    from test_recognition import hand
+
+    from handbridge.recognition import GestureRecognizer
+
+    current = [hand(0, "open")]
+    instances = []
+
+    class LandmarkTracker(FakeTracker):
+        def process(self, frame, timestamp):
+            return current[0]
+
+    harness = make_runtime(tracker_factory=LandmarkTracker)
+
+    def create(config):
+        recognizer = GestureRecognizer(config)
+        instances.append(recognizer)
+        return recognizer
+
+    monkeypatch.setattr(runtime_module, "GestureRecognizer", create)
+    settings = copy.deepcopy(harness.runtime.settings)
+    settings.advanced_gestures = True
+    settings.profile_mode = "locked"
+    settings.profiles["default"]["swipe_right"] = "hotkey_right"
+    harness.runtime.apply_settings(settings)
+    harness.start()
+    before = len(instances)
+    harness.runtime.set_control_enabled(True)
+    spin_until(lambda: len(instances) > before and instances[-1]._last_timestamp == 0)
+    for frame in range(1, 22):
+        t = frame / 30
+        current[0] = hand(t, "open", x=.5 + min(.115, max(0, t - .2) * .46))
+        spin_until(lambda: instances[-1]._last_timestamp == t)
+    assert harness.backend.events == [("key_down", "right"), ("key_up", "right")]
+    assert instances[-1].config.advanced_gestures
+
+
+@pytest.mark.parametrize("source,target,event,action,key,bridge", [
+    ("thumbs_up", "open", "fist_open", "press_f", "f", "two_finger_scroll"),
+    ("open", "thumbs_up", "open_fist", "press_esc", "esc", "pointer"),
+])
+def test_open_close_flows_reach_configured_action_backend(make_runtime, monkeypatch, source,
+                                                        target, event, action, key, bridge):
+    from test_recognition import hand
+
+    from handbridge.recognition import GestureRecognizer
+
+    current = [hand(0, source)]
+    instances = []
+
+    class LandmarkTracker(FakeTracker):
+        def process(self, frame, timestamp):
+            return current[0]
+
+    harness = make_runtime(tracker_factory=LandmarkTracker)
+
+    def create(config):
+        recognizer = GestureRecognizer(config)
+        instances.append(recognizer)
+        return recognizer
+
+    monkeypatch.setattr(runtime_module, "GestureRecognizer", create)
+    settings = copy.deepcopy(harness.runtime.settings)
+    settings.advanced_gestures = True
+    settings.profile_mode = "locked"
+    settings.profiles["default"][event] = action
+    harness.runtime.apply_settings(settings)
+    harness.start()
+    before = len(instances)
+    harness.runtime.set_control_enabled(True)
+    spin_until(lambda: len(instances) > before and instances[-1]._last_timestamp == 0)
+    for t, pose in [(.13, source), (.20, bridge), (.27, bridge), (.35, target),
+                    (.50, target), (.60, target)]:
+        current[0] = hand(t, pose)
+        spin_until(lambda: instances[-1]._last_timestamp == t)
+    assert harness.backend.events == [("key_down", key), ("key_up", key)]
+
+
 def test_stop_returns_before_worker_finishes_and_event_loop_stays_responsive(make_runtime):
     harness = make_runtime(capture_factory=lambda index: FakeCapture(delay=.05))
     harness.start()

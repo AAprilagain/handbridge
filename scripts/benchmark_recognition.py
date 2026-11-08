@@ -1,8 +1,7 @@
 """Measure synthetic recognition behavior and CPU cost without camera/input APIs.
 
 Run from the repository with ``python scripts/benchmark_recognition.py``. The
-benchmark measures the current recognizer only. Historical comparisons are
-preserved in docs/benchmarks/recognition.json. Results describe artificial
+benchmark measures the current recognizer only. Results describe artificial
 landmarks, not real-user accuracy, camera latency or detector performance.
 """
 
@@ -21,7 +20,7 @@ from time import perf_counter_ns
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
 from handbridge.models import HandSample, Landmark
-from handbridge.recognition import GestureRecognizer
+from handbridge.recognition import GestureConfig, GestureRecognizer
 from scripts.generate_demo import synthetic_hand
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -29,7 +28,9 @@ ROOT = Path(__file__).resolve().parents[1]
 
 class CurrentAdapter:
     def __init__(self):
-        self.recognizer = GestureRecognizer()
+        # Include optional shortcut recognition in this algorithm benchmark.
+        self.recognizer = GestureRecognizer(GestureConfig(advanced_gestures=True))
+        self.recognizer.process(synthetic_hand(-.03, pinch=.8))
 
     @staticmethod
     def prepare(sample):
@@ -73,8 +74,18 @@ class Scenario:
             elif self.name in {"click", "double_click", "drag"}:
                 closed = timestamp < (1.2 if self.name == "drag" else .15)
                 if self.name == "double_click":
-                    closed = closed or .26 <= timestamp < .4
+                    # The open gap must be long enough for a 15 fps camera to see a
+                    # release; the release debounce and confirmation live inside it.
+                    closed = closed or .32 <= timestamp < .5
                 sample = synthetic_hand(timestamp, pinch=.1 if closed else .6)
+            elif self.name in {"fist_open", "open_fist"}:
+                source, target, bridge = (("fist", "open", "two_finger_scroll")
+                                          if self.name == "fist_open"
+                                          else ("open", "fist", "pointer"))
+                pose = source if timestamp < .3 else (bridge if timestamp < .43 else target)
+                if pose == "fist" and number % 2:
+                    pose = "thumbs_up"  # Thumb changes must not split the fist category.
+                sample = synthetic_hand(timestamp, pose)
             else:
                 raise ValueError(self.name)
             result.append(sample)
@@ -83,7 +94,8 @@ class Scenario:
 
 SCENARIOS = [Scenario(name, 1.2) for name in (
     "swipe_left", "swipe_right", "swipe_up", "swipe_down",
-)] + [Scenario("click", 1.), Scenario("double_click", 1.), Scenario("drag", 1.8)]
+)] + [Scenario("click", 1.), Scenario("double_click", 1.), Scenario("drag", 1.8),
+      Scenario("fist_open", 1.2), Scenario("open_fist", 1.2)]
 
 
 def run_case(factory, samples, repeats):
@@ -163,6 +175,7 @@ def main():
         "generated_at_utc": datetime.now(timezone.utc).isoformat(),
         "environment": {"python": platform.python_version(), "platform": platform.platform()},
         "methodology": {
+            "configuration": "Optional advanced gestures enabled; pointer seeded before pinch scenarios.",
             "input": "Deterministic anatomical toy landmarks, with the same timed paths at 15/30/60 FPS.",
             "timing": "perf_counter_ns around recognition only; input preparation/event aggregation excluded; one warm-up pass.",
             "discrete_events": "All events except per-frame move/drag updates; list order and counts compared across FPS.",
