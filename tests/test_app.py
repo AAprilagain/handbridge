@@ -31,7 +31,11 @@ assert not isValid(created[0]), 'Qt window must be destroyed before Python exits
 
 
 @pytest.mark.skipif(sys.platform != "win32", reason="Windows console handler")
-def test_console_close_during_replay_disarms_and_exits_without_saving_draft(tmp_path):
+@pytest.mark.parametrize("encoding, expected", [
+    ("cp1252", "HandBridge started"),
+    ("utf-8", "HandBridge 已启动"),
+])
+def test_console_close_during_replay_disarms_and_exits_without_saving_draft(tmp_path, encoding, expected):
     code = """
 import threading
 from handbridge import console, ui
@@ -61,6 +65,8 @@ assert main(['--smoke', '--console-launch', '--demo']) == 0
 assert states[-2:] == ['stopping', 'stopped'], states
 """
     env = dict(os.environ, QT_QPA_PLATFORM="offscreen", HANDBRIDGE_ARTIFACTS=str(tmp_path))
-    subprocess.run([sys.executable, "-c", code], env=env, check=True,
-                   capture_output=True, text=True, timeout=15)
+    env["PYTHONIOENCODING"] = encoding
+    result = subprocess.run([sys.executable, "-c", code], env=env, check=True,
+                            capture_output=True, timeout=15)
+    assert expected.encode(encoding) in result.stdout
     assert not (tmp_path / "smoke-settings.json").exists()

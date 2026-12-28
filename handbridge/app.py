@@ -95,7 +95,12 @@ def main(argv=None):
 
         console = ConsoleSession(window.runtime)
         window.entering_desktop.connect(console.minimize)
-        print("HandBridge 已启动。关闭此窗口将退出程序，未保存的编辑会丢失。", flush=True)
+        try:
+            print("HandBridge 已启动。关闭此窗口将退出程序，未保存的编辑会丢失。", flush=True)
+        except UnicodeEncodeError:
+            # Redirected output on Windows can use a legacy code page.
+            print("HandBridge started. Closing this window exits the app and discards unsaved edits.",
+                  flush=True)
     hotkey = None
     if not args.no_hotkey and not args.smoke:
         hotkey = PauseHotkey(app, window.pause_control)
