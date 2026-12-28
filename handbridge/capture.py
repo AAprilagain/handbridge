@@ -5,6 +5,58 @@ import queue
 import time
 
 
+class _FrameMailbox:
+    """Single writer, single reader. Send a wakeup instead of pickling BGR pixels."""
+
+    def __init__(self, context, capacity=1920 * 1080 * 3):
+        self.messages = context.Queue(maxsize=1)
+        self._pixels = context.RawArray("B", capacity)
+        self._size = context.RawArray("i", 2)
+        self._timestamp = context.RawValue("d", 0)
+        self._lock = context.Lock()
+
+    def put(self, item):
+        timestamp, frame = item
+        # Keep the ordinary queue path for larger frames and synthetic probes.
+        if (getattr(frame, "dtype", None) != "uint8" or frame.ndim != 3
+                or frame.shape[2] != 3 or frame.nbytes > len(self._pixels)):
+            try:
+                self.messages.put_nowait(item)
+            except queue.Full:
+                pass
+            return
+        import numpy as np
+
+        with self._lock:
+            # A pending wakeup also covers every subsequent overwrite. The
+            # reader clears the width only after taking its private snapshot.
+            np.copyto(np.ndarray(frame.shape, np.uint8, buffer=self._pixels), frame)
+            if not self._size[1]:
+                try:
+                    self.messages.put_nowait(None)
+                except queue.Full:
+                    return
+            self._size[:] = frame.shape[:2]
+            self._timestamp.value = timestamp
+
+    def get(self, timeout):
+        value = self.messages.get(timeout=timeout)
+        if value is not None:
+            return value
+        import numpy as np
+
+        # Bound the wait even if the native camera process died mid-copy.
+        if not self._lock.acquire(timeout=timeout):
+            raise RuntimeError("摄像头传输超时。")
+        try:
+            height, width = self._size
+            frame = np.ndarray((height, width, 3), np.uint8, buffer=self._pixels).copy()
+            self._size[1] = 0
+            return self._timestamp.value, frame
+        finally:
+            self._lock.release()
+
+
 def _probe_camera(index, frames, ready, stopped):
     """Camera-free transport check, also used to verify frozen spawn bootstrapping."""
     ready.send(True)
@@ -35,30 +87,20 @@ def _camera_process(index, frames, ready, stopped):
                 stopped.wait(.04)
                 continue
             failures = 0
-            try:
-                frames.put_nowait((timestamp, frame))
-            except queue.Full:
-                try:
-                    frames.get_nowait()
-                except queue.Empty:
-                    pass
-                try:
-                    frames.put_nowait((timestamp, frame))
-                except queue.Full:
-                    pass
+            frames.put((timestamp, frame))
     except Exception as exc:
         try:
             ready.send(False)
         except (OSError, BrokenPipeError):
             pass
         try:
-            frames.put_nowait(str(exc))
+            frames.messages.put_nowait(str(exc))
         except queue.Full:
             pass
     finally:
         if cap is not None:
             cap.release()
-        frames.cancel_join_thread()
+        frames.messages.cancel_join_thread()
 
 
 class ProcessCamera:
@@ -66,7 +108,7 @@ class ProcessCamera:
 
     def __init__(self, index, *, _target=None, open_timeout=5.0):
         context = multiprocessing.get_context("spawn")
-        self._frames = context.Queue(maxsize=1)
+        self._frames = _FrameMailbox(context)
         self._stop = context.Event()
         receiving, sending = context.Pipe(duplex=False)
         self._process = context.Process(
@@ -112,5 +154,5 @@ class ProcessCamera:
             self._process.kill()
             self._process.join(1.)
         self._opened = False
-        self._frames.close()
-        self._frames.cancel_join_thread()
+        self._frames.messages.close()
+        self._frames.messages.cancel_join_thread()

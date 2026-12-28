@@ -29,6 +29,22 @@ def test_editing_same_profile_releases_drag_and_does_not_repress():
     assert backend.events == [("mouse_down", "left"), ("mouse_up", "left")]
 
 
+@pytest.mark.parametrize("same_bindings", [True, False])
+def test_drag_activating_a_new_window_requires_compatible_mouse_bindings(same_bindings):
+    backend = RecordingBackend()
+    executor = ActionExecutor(backend)
+    target = dict(DEFAULT_PROFILES["browser"])
+    if not same_bindings:
+        target["drag_start"] = "do_nothing"
+    executor.execute(event("drag_start"), DEFAULT_PROFILES["default"])
+    executor.execute(event("drag", x=.7, y=.4), target, "browser")
+    assert bool(executor.held_buttons) == same_bindings
+    executor.execute(event("drag_end"), target, "browser")
+    middle = [("move", .7, .4)] if same_bindings else []
+    assert backend.events == [("mouse_down", "left"), *middle, ("mouse_up", "left")]
+    assert not executor.held_buttons
+
+
 def test_pause_release_all_is_idempotent():
     backend = RecordingBackend()
     executor = ActionExecutor(backend)

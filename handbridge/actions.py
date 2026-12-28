@@ -9,7 +9,13 @@ from threading import RLock
 
 from .dpi import to_pixels, virtual_screen
 from .models import GestureEvent
-from .profiles import ACTION_LABELS, GESTURE_LABELS, compatible_actions, parse_hotkey
+from .profiles import (
+    ACTION_LABELS,
+    GESTURE_LABELS,
+    action_for_event,
+    compatible_actions,
+    parse_hotkey,
+)
 
 
 class RecordingBackend:
@@ -102,6 +108,9 @@ class PyAutoGUIBackend:
 
 _BUTTON_FLAGS = {"left": (0x0002, 0x0004), "right": (0x0008, 0x0010), "middle": (0x0020, 0x0040)}
 _WHEEL_FLAG = 0x0800
+_MOUSE_DRAG = {
+    "drag_start": "mouse_down_left", "drag": "mouse_drag", "drag_end": "mouse_up_left",
+}
 
 
 class WindowsBackend:
@@ -248,17 +257,29 @@ class ActionExecutor:
     def execute(self, event: GestureEvent, profile: dict, profile_name: str = "default") -> str:
         with self._lock:
             if self.profile_name != profile_name or self._profile_snapshot != profile:
-                self._release_all()
+                # A mouse-down on an inactive window brings it to the front.
+                # Let that same drag continue only across identical mouse bindings.
+                continuing_drag = (
+                    event.name == "drag" and self.profile_name != profile_name
+                    and self.held_buttons == {"left"} and not self.held_keys
+                    and self._profile_snapshot is not None
+                    and all(self._profile_snapshot.get(k) == profile.get(k) == v
+                            for k, v in _MOUSE_DRAG.items())
+                )
+                if continuing_drag:
+                    self._scroll_remainder = 0.
+                else:
+                    self._release_all()
                 self.profile_name = profile_name
                 self._profile_snapshot = dict(profile)
             # Never consult a new profile to determine whether an old drag is released.
             if event.name == "drag_end":
                 self._release_all()
-            action = profile.get(event.name, "do_nothing")
+            action = action_for_event(event, profile)
             if not isinstance(action, str):
                 raise ValueError("动作 ID 必须是字符串")
             custom = action.startswith("hotkey:")
-            if event.name not in GESTURE_LABELS and action != "do_nothing":
+            if event.name not in GESTURE_LABELS and event.name != "custom_combo" and action != "do_nothing":
                 raise ValueError(f"未知手势: {event.name}")
             if (custom and event.name in {"move", "drag"}) or (
                 not custom and action not in compatible_actions(event.name)
@@ -308,6 +329,8 @@ class ActionExecutor:
                         self._scroll_remainder -= whole
                 elif custom:
                     self._shortcut(parse_hotkey(action))
+                elif action in {"zoom_in", "zoom_out"}:
+                    self._shortcut(("ctrl", "=" if action == "zoom_in" else "-"))
                 elif action == "press_f5":
                     self._shortcut(("shift", "f5"))
                 elif action.startswith("press_"):

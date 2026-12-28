@@ -5,7 +5,7 @@ import os
 import threading
 import time
 from collections import deque
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 
 import numpy as np
 import pytest
@@ -17,7 +17,8 @@ from PySide6.QtWidgets import QApplication
 
 from handbridge import runtime as runtime_module
 from handbridge.actions import ActionExecutor, RecordingBackend
-from handbridge.models import GestureEvent, HandSample, RecognitionResult
+from handbridge.models import GestureEvent, HandFrame, HandSample, RecognitionResult
+from handbridge.recognition import GestureConfig
 from handbridge.recording import LandmarkRecorder, read_recording
 from handbridge.settings import AppSettings
 
@@ -224,6 +225,152 @@ def test_preview_publishes_recognition_without_sending_input(make_runtime):
     assert not harness.executor.held_buttons
 
 
+def test_desktop_bar_routes_windows_mouse_and_shortcuts_without_video(make_runtime, monkeypatch, tmp_path):
+    from handbridge import dpi
+    from handbridge.actions import WindowsBackend
+    from handbridge.settings import SettingsStore
+    from handbridge.ui import MainWindow
+
+    # Use the production Windows backend, replacing only the final native calls.
+    calls = []
+
+    class Desktop:
+        def SetCursorPos(self, x, y):
+            calls.append(("move", x, y))
+
+        def mouse_event(self, flag, x, y, data, extra):
+            calls.append(("mouse", flag, data))
+
+        def keyDown(self, key, **kwargs):
+            calls.append(("down", key))
+
+        def keyUp(self, key, **kwargs):
+            calls.append(("up", key))
+
+    backend = WindowsBackend()
+    backend._user32 = backend._api = Desktop()
+    monkeypatch.setattr(backend, "_cursor_point", lambda: backend._last)
+    monkeypatch.setattr(dpi, "virtual_screen", lambda: (-1600, 0, 3200, 900))
+    harness = make_runtime(backend=backend)
+    runtime = harness.runtime
+    settings = copy.deepcopy(runtime.settings)
+    settings.audio_feedback = False
+    settings.profiles["browser"]["swipe_left"] = "hotkey:alt+left"
+    settings.profiles["WPS"]["swipe_left"] = "hotkey:ctrl+s"
+    runtime.apply_settings(settings)
+    title = ["Example - Edge"]
+    runtime._window_provider = lambda: title[0]
+    window = MainWindow(settings, SettingsStore(tmp_path / "settings.json"), runtime)
+    frames = []
+    runtime.frame_ready.connect(frames.append)
+    try:
+        window.show()
+        window.control_button.click()
+        spin_until(lambda: runtime.state == "controlling")
+        assert window.isMinimized() and frames and not runtime.preview_visible
+        harness.script.queue("move", "click", "scroll", "swipe_left")
+        spin_until(lambda: ("up", "alt") in calls)
+        assert calls == [("move", 0, 450), ("mouse", 2, 0), ("mouse", 4, 0),
+                         ("mouse", 0x0800, 120), ("down", "alt"), ("down", "left"),
+                         ("up", "left"), ("up", "alt")]
+        frames.clear()
+        title[0] = "Document - WPS"
+        harness.script.queue("swipe_left", "drag_start")
+        spin_until(lambda: calls[-1:] == [("mouse", 2, 0)])
+        assert calls[-6:] == [("down", "ctrl"), ("down", "s"), ("up", "s"), ("up", "ctrl"),
+                              ("move", 0, 450), ("mouse", 2, 0)]
+        assert not frames
+        window.desktop_bar.pause.click()
+        assert calls[-1] == ("mouse", 4, 0) and not harness.executor.held_buttons
+        count = len(calls)
+        harness.script.queue("move", "click", "swipe_left")
+        spin_until(lambda: harness.script.consumed == 9)
+        assert len(calls) == count
+        window.desktop_bar.back.click()
+        spin_until(lambda: bool(frames))
+        assert runtime.state == "preview" and len(calls) == count
+    finally:
+        runtime.stop()
+        spin_until(lambda: runtime._session is None)
+        window.close()
+        window.deleteLater()
+
+
+def test_secondary_hand_can_tap_without_interrupting_primary_or_sending_clicks():
+    from test_recognition import hand
+
+    recognizer = runtime_module._HandGestures(GestureConfig())
+    for i, ratio in enumerate((.8, .1, .1, .1, .8)):
+        t = i / 30
+        left = replace(hand(t, pinch=ratio, x=.3), handedness="Left")
+        right = hand(t, pinch=.8, x=.7)
+        result, metrics = recognizer.process(HandFrame(right, (left,)))
+        assert [e.name for e in result.events] == ["move"]
+        assert result.cursor[0] > .5
+    assert metrics["hand_count"] == 2
+    assert metrics["handedness"] == "Right"
+    assert metrics["hand_gestures"] == {"Left": "click", "Right": "move"}
+
+
+def test_direct_handover_releases_drag_and_drops_observers_pending_tap():
+    from test_recognition import hand
+
+    recognizer = runtime_module._HandGestures(GestureConfig())
+    for i in range(13):
+        t = i * .05
+        right = hand(t, pinch=.8 if i == 0 else .1)
+        left = replace(hand(t, pinch=.8 if i < 10 else .1), handedness="Left")
+        result, _ = recognizer.process(HandFrame(right, (left,)))
+    assert result.gesture == "drag"
+    for t in (.65, .70):
+        left = replace(hand(t, pinch=.8), handedness="Left")
+        result, metrics = recognizer.process(HandFrame(left))
+        expected = ["drag_end", "move"] if t == .65 else ["move"]
+        assert [e.name for e in result.events] == expected
+        assert metrics["handedness"] == "Left"
+
+
+def test_missing_selected_hand_still_reports_visible_hand_without_actions():
+    from test_recognition import hand
+
+    recognizer = runtime_module._HandGestures(GestureConfig())
+    result, metrics = recognizer.process(HandFrame(HandSample(0, ()), (hand(0),)))
+    assert metrics["hand_count"] == 1 and metrics["hand_detected"]
+    assert metrics["handedness"] == "Unknown"
+    assert metrics["hand_gestures"] == {"Right": "move"}
+    assert result.cursor is None and not result.events
+
+
+def test_preview_wakes_ui_without_waiting_for_timer(make_runtime):
+    harness = make_runtime()
+    runtime = harness.runtime
+    runtime._poll_timer.stop()
+    threads = []
+    runtime.frame_ready.connect(lambda frame: threads.append(threading.get_ident()))
+    try:
+        harness.start()
+        spin_until(lambda: len(threads) >= 3)
+        assert set(threads) == {threading.get_ident()}
+        assert not harness.backend.events
+    finally:
+        runtime._poll_timer.start()
+
+
+def test_configuration_reused_until_control_or_settings_change(make_runtime):
+    runtime = make_runtime().runtime
+    _, revision, config = runtime._configuration()
+    assert config.fast_tap
+    assert runtime._configuration(revision) is None
+    settings = copy.deepcopy(runtime.settings)
+    settings.fast_tap = False
+    runtime.apply_settings(settings)
+    _, next_revision, changed = runtime._configuration(revision)
+    assert not changed.fast_tap and config.fast_tap
+    assert runtime._configuration(next_revision) is None
+    runtime.pause()
+    assert runtime._configuration(next_revision) is not None
+
+
 @pytest.mark.parametrize("operation", ["pause", "stop", "apply_settings", "disable_control"])
 def test_pausing_stopping_or_changing_profile_releases_drag(make_runtime, operation):
     harness = make_runtime()
@@ -291,6 +438,90 @@ def test_pause_replaces_real_recognizer_and_drops_locked_position(make_runtime, 
     assert not any(event[0] == "click" for event in harness.backend.events)
     if stage == "drag":
         assert harness.backend.events[-1] == ("mouse_up", "left")
+
+
+def test_two_hand_shortcut_only_runs_once_while_control_is_enabled(make_runtime, monkeypatch):
+    from test_recognition import hand
+
+    from handbridge.recognition import GestureRecognizer
+
+    class DualTracker(FakeTracker):
+        def process(self, frame, timestamp):
+            self.calls += 1
+            t = self.calls / 30
+            left = replace(hand(t, "open", x=.3), handedness="Left")
+            return HandFrame(hand(t, "fist", x=.7), (left,))
+
+    harness = make_runtime(tracker_factory=DualTracker)
+    monkeypatch.setattr(runtime_module, "GestureRecognizer", GestureRecognizer)
+    runtime = harness.runtime
+    settings = copy.deepcopy(runtime.settings)
+    settings.profile_mode = "locked"
+    settings.profiles["default"]["combo_left_open"] = "hotkey:ctrl+shift+s"
+    runtime.apply_settings(settings)
+    detected, actions = [], []
+    runtime.result_ready.connect(lambda result: detected.extend(e.name for e in result.events))
+    runtime.action_performed.connect(actions.append)
+    harness.start()
+    spin_until(lambda: detected)
+    assert detected == ["combo_left_open"] and not harness.backend.events
+    runtime.set_control_enabled(True)
+    spin_until(lambda: actions)
+    target = harness.trackers[0].calls + 30
+    spin_until(lambda: harness.trackers[0].calls >= target)
+    runtime.pause()
+    spin_until(lambda: len(detected) >= 3)
+    assert detected == ["combo_left_open"] * 3
+    assert actions == ["左手张掌 ＋ 右手握拳 → CTRL+SHIFT+S"]
+    assert harness.backend.events == [
+        ("key_down", "ctrl"), ("key_down", "shift"), ("key_down", "s"),
+        ("key_up", "s"), ("key_up", "shift"), ("key_up", "ctrl"),
+    ]
+    assert not harness.executor.held_keys
+
+
+def test_custom_profile_live_and_replay_use_same_rules_but_only_live_sends_keys(
+        make_runtime, monkeypatch, tmp_path):
+    from test_custom_combos import A, B, frame, rule
+
+    from handbridge.recognition import GestureRecognizer
+
+    class DualTracker(FakeTracker):
+        def process(self, image, timestamp):
+            self.calls += 1
+            return frame(self.calls / 30, A if self.calls % 30 < 15 else B)
+
+    harness = make_runtime(tracker_factory=DualTracker)
+    monkeypatch.setattr(runtime_module, "GestureRecognizer", GestureRecognizer)
+    runtime = harness.runtime
+    settings = copy.deepcopy(runtime.settings)
+    settings.profile_mode, settings.locked_profile = "locked", "browser"
+    settings.profiles["browser"]["custom_combos"] = [rule(A, B, cooldown=10)]
+    runtime.apply_settings(settings)
+    labels = []
+    runtime.action_performed.connect(labels.append)
+    harness.start()
+    runtime.set_control_enabled(True)
+    spin_until(lambda: labels)
+    runtime.stop()
+    spin_until(lambda: runtime.state == "stopped")
+    assert labels == ["保存 → CTRL+S"]
+    expected = [("key_down", "ctrl"), ("key_down", "s"), ("key_up", "s"), ("key_up", "ctrl")]
+    assert harness.backend.events == expected
+    path = tmp_path / "poses.jsonl"
+    recorder = LandmarkRecorder(path)
+    for t, pose in [(0, A), (.2, A), (.3, B), (.5, B)]:
+        pair = frame(t, pose)
+        recorder.write(pair.primary, RecognitionResult([]), pair.others)
+    recorder.close()
+    replayed = []
+    runtime.result_ready.connect(lambda result: replayed.extend(result.events))
+    runtime.start_replay(path)
+    spin_until(lambda: runtime.state == "preview")
+    runtime.set_control_enabled(True)
+    spin_until(lambda: runtime.state == "stopped")
+    assert replayed == [GestureEvent("custom_combo", .5, {"name": "保存"})]
+    assert harness.backend.events == expected
 
 
 def test_saved_advanced_setting_reaches_real_swipe_and_action_backend(make_runtime, monkeypatch):

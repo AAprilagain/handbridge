@@ -10,19 +10,86 @@ import logging
 import threading
 import time
 from collections import deque
-from dataclasses import dataclass, field, fields
+from dataclasses import dataclass, field, fields, replace
 
-from PySide6.QtCore import QObject, QTimer, Signal
+from PySide6.QtCore import QObject, Qt, QTimer, Signal, Slot
 
 from .actions import ActionExecutor
 from .capture import ProcessCamera
-from .models import RecognitionResult
-from .profiles import ProfileResolver
+from .combinations import CombinationRecognizer
+from .custom_combos import CustomCombos
+from .models import HandFrame, HandSample
+from .profiles import COMBO_LABELS, ProfileResolver
 from .recognition import GestureConfig, GestureRecognizer
-from .recording import LandmarkRecorder, read_recording
-from .tracking import HandTracker, draw_sample
+from .recording import LandmarkRecorder, read_frames
+from .tracking import HandTracker, draw_hands
 
 log = logging.getLogger(__name__)
+
+
+class _HandGestures:
+    """Keep preview gestures isolated from the hand that owns desktop input."""
+
+    def __init__(self, config, profiles=None):
+        self.config = config
+        self.profiles = profiles or {}
+        self.custom = None
+        self.primary = GestureRecognizer(config)
+        self.side = None
+        self.observers = {}
+        self.profile = None
+        self.combos = (CombinationRecognizer(config.combo_hold, config.combo_distance)
+                       if config.combo_enabled else None)
+
+    def process(self, hands: HandFrame, profile="default"):
+        if self.combos and self.profile != profile:
+            self.combos.reset()
+            self.profile = profile
+            rules = self.profiles.get(profile, {}).get("custom_combos", ())
+            self.custom = CustomCombos(rules, self.config.pinch_close) if rules else None
+        sample = hands.primary
+        side = sample.handedness if sample.landmarks else None
+        releases = []
+        if self.side and side and side != self.side:
+            # Direct handover without an empty frame: release the old drag
+            # before moving, and never inherit a pending tap from either hand.
+            releases = self.primary.process(HandSample(sample.timestamp, ())).events
+            self.primary = GestureRecognizer(self.config)
+        self.side = side
+        result = self.primary.process(sample)
+        if releases:
+            result = replace(result, events=releases + result.events)
+
+        results = {side: result} if side else {}
+        observers = {}
+        for other in hands.others:
+            key = other.handedness
+            if key == "Unknown" or key in results:
+                continue
+            observer = self.observers.get(key) or GestureRecognizer(self.config)
+            observers[key] = observer
+            results[key] = observer.process(other)
+        self.observers = observers
+        combo = self.custom.process(sample.timestamp, results) if self.custom else None
+        if combo is not None:
+            self.combos.reset()
+        elif self.combos:
+            combo = self.combos.process(hands, results)
+        if combo is not None:
+            # A combined gesture owns this frame. Discard single-hand swipe
+            # and tap history so it cannot fire as the other hand leaves.
+            self.primary.reset()
+            for observer in observers.values():
+                observer.reset()
+            result = combo
+        gestures = {key: r.posture if combo is not None else r.gesture for key, r in results.items()}
+        if combo is not None and self.custom and self.custom.pose and combo.gesture.startswith("custom_"):
+            gestures = dict(zip(("Left", "Right"), self.custom.pose))
+        count = len(hands.visible)
+        return result, {
+            "hand_detected": count > 0, "hand_count": count,
+            "handedness": side or "Unknown", "hand_gestures": gestures,
+        }
 
 
 @dataclass
@@ -62,6 +129,7 @@ def active_window_title():
 
 
 class GestureRuntime(QObject):
+    _preview_available = Signal()
     frame_ready = Signal(object)
     status_changed = Signal(str)
     result_ready = Signal(object)
@@ -83,6 +151,7 @@ class GestureRuntime(QObject):
         self._counter = 0
         self._revision = 0
         self._control = False
+        self.preview_visible = True
         self._executor = executor if executor is not None else ActionExecutor()
         self._capture_factory = capture_factory
         self._tracker_factory = tracker_factory
@@ -92,6 +161,9 @@ class GestureRuntime(QObject):
         # Recent normalized pinch ratios: the dashboard plots them against the
         # thresholds and the settings page can suggest a pair from them.
         self.recent_ratios: deque = deque(maxlen=900)
+        # Wake the UI once per pending batch. Keep the timer for worker exit,
+        # startup errors and stalled-camera notifications without new frames.
+        self._preview_available.connect(self._poll, Qt.ConnectionType.QueuedConnection)
         self._poll_timer = QTimer(self)
         self._poll_timer.setInterval(33)
         self._poll_timer.timeout.connect(self._poll)
@@ -144,7 +216,8 @@ class GestureRuntime(QObject):
 
     def set_control_enabled(self, enabled):
         with self._gate:
-            if enabled and (self.replay_active or self.state not in
+            if enabled and (not self._session or self._session.stop.is_set()
+                            or self.replay_active or self.state not in
                             ("preview", "controlling", "paused")):
                 return
             self._control = bool(enabled)
@@ -208,7 +281,7 @@ class GestureRuntime(QObject):
                 return
             try:
                 # Validate the header/first sample before changing runtime state.
-                probe = read_recording(path)
+                probe = read_frames(path)
                 next(probe)
                 probe.close()
             except Exception as exc:
@@ -230,8 +303,10 @@ class GestureRuntime(QObject):
         if self.replay_active:
             self.stop()
 
-    def _configuration(self):
+    def _configuration(self, previous_revision=None):
         with self._gate:
+            if self._revision == previous_revision:
+                return None
             snapshot = copy.deepcopy(self.settings)
             return snapshot, self._revision, GestureConfig(**{
                 item.name: getattr(snapshot, item.name)
@@ -257,9 +332,12 @@ class GestureRuntime(QObject):
                     session.captured = (counter, captured_at, frame)
                     session.condition.notify()
         except Exception as exc:
-            log.exception("camera_read_failed")
-            session.error = str(exc)
-            session.stop.set()
+            # Closing the launcher also closes the camera's console. A pending
+            # read can report that child exiting after stop was already requested.
+            if not session.stop.is_set():
+                log.exception("camera_read_failed")
+                session.error = str(exc)
+                session.stop.set()
         finally:
             cap.release()
             with session.condition:
@@ -271,13 +349,14 @@ class GestureRuntime(QObject):
             import cv2
 
             settings, revision, config = self._configuration()
-            recognizer = GestureRecognizer(config)
+            recognizer = _HandGestures(config, settings.profiles)
             cap = (self._capture_factory or ProcessCamera)(settings.camera_index)
             if not cap.isOpened():
                 raise RuntimeError("无法打开摄像头，请检查设备索引、占用情况和系统权限。")
             tracker = (self._tracker_factory or HandTracker)(
                 backend=settings.tracker_backend, dominant_hand=settings.dominant_hand
             )
+            tracker.mirrored = settings.mirror
             if session.stop.is_set():
                 return
             session.capture_thread = threading.Thread(
@@ -318,27 +397,38 @@ class GestureRuntime(QObject):
                                 self._set_state("paused")
                                 session.actions.append("画面停滞，已自动暂停控制")
                     continue
-                new_settings, new_revision, new_config = self._configuration()
-                if new_revision != revision:
-                    recognizer = GestureRecognizer(new_config)
-                    settings, revision = new_settings, new_revision
+                changed = self._configuration(revision)
+                if changed is not None:
+                    settings, revision, config = changed
+                    recognizer = _HandGestures(config, settings.profiles)
                     tracker.dominant_hand = settings.dominant_hand
+                    tracker.mirrored = settings.mirror
+                # Desktop mode still publishes gestures and metrics, but has
+                # no video surface to draw or copy frames for.
+                render = self.preview_visible
                 if settings.mirror:
                     frame = cv2.flip(frame, 1)
-                else:
+                elif render and self._capture_factory is not None and settings.show_skeleton:
+                    # ProcessCamera already returns an owned snapshot. Custom
+                    # sources may reuse their buffer, so protect it from drawing.
                     frame = frame.copy()
-                sample = tracker.process(frame, timestamp)
-                result = recognizer.process(sample)
-                if result.pinch_ratio is not None:
-                    self.recent_ratios.append(result.pinch_ratio)
+                hands = tracker.process(frame, timestamp)
+                if isinstance(hands, HandSample):  # Single-hand tracker adapters.
+                    hands = HandFrame(hands)
                 now = time.perf_counter()
-                if now - last_profile_check >= .2:
+                # An Alt+Tab can land between two camera frames. Do not deliver
+                # a shortcut with the previous app's cached profile.
+                if self._control or now - last_profile_check >= .2:
                     title = self._window_provider()
                     last_profile_check = now
                 profile = self._resolver.resolve(settings, title)
+                result, hand_metrics = recognizer.process(hands, profile)
+                if result.pinch_ratio is not None:
+                    self.recent_ratios.append(result.pinch_ratio)
+                now = time.perf_counter()
                 self._dispatch(session, revision, result, profile, timestamp)
-                if settings.show_skeleton:
-                    draw_sample(frame, sample, settings.movement_rect)
+                if render and settings.show_skeleton:
+                    draw_hands(frame, hands, settings.movement_rect)
                 processed.append(now)
                 latencies.append((now - timestamp) * 1000)
                 span = processed[-1] - processed[0]
@@ -346,14 +436,13 @@ class GestureRuntime(QObject):
                     "fps": (len(processed) - 1) / span if span > 0 else 0.0,
                     "latency_ms": latencies[-1],
                     "p95_ms": sorted(latencies)[int((len(latencies) - 1) * .95)],
-                    "hand_detected": bool(sample.landmarks),
-                    "handedness": sample.handedness,
+                    **hand_metrics,
                     "replay": False,
                 }
                 with self._gate:
                     if self._recorder:
-                        self._recorder.write(sample, result)
-                self._publish(session, frame, result, metrics, (profile, title))
+                        self._recorder.write(hands.primary, result, hands.others)
+                self._publish(session, frame if render else None, result, metrics, (profile, title))
         except Exception as exc:
             log.exception("gesture_session_failed")
             session.error = str(exc)
@@ -393,10 +482,15 @@ class GestureRuntime(QObject):
             for event in result.events:
                 label = self._executor.execute(event, profile, profile_name)
                 if event.name not in ("move", "drag") and label:
+                    if event.name in COMBO_LABELS:
+                        label = f"{COMBO_LABELS[event.name]} → {label}"
+                    elif event.name == "custom_combo":
+                        label = f"{event.data['name']} → {label}"
                     session.actions.append(label)
 
     def _publish(self, session, frame, result, metrics, profile):
         with self._gate:
+            notify = session.result is None
             session.ready = True
             session.frame = frame
             session.result = result
@@ -404,43 +498,49 @@ class GestureRuntime(QObject):
                                     if event.name not in ("move", "drag"))
             session.metrics = metrics
             session.profile = profile
+        if notify:
+            self._preview_available.emit()
 
     def _replay_worker(self, session):
         try:
             import numpy as np
 
-            _, revision, config = self._configuration()
-            recognizer = GestureRecognizer(config)
+            settings, revision, config = self._configuration()
+            recognizer = _HandGestures(config, settings.profiles)
+            profile = self._resolver.resolve(settings, "")
             wall_start = time.perf_counter()
             origin = None
             processed = deque(maxlen=60)
-            for sample in read_recording(session.replay_path):
+            for hands in read_frames(session.replay_path):
+                sample = hands.primary
                 if origin is None:
                     origin = sample.timestamp
                 remaining = sample.timestamp - origin - (time.perf_counter() - wall_start)
                 if session.stop.wait(max(0, remaining)):
                     break
-                _, new_revision, new_config = self._configuration()
-                if new_revision != revision:
-                    recognizer, revision = GestureRecognizer(new_config), new_revision
-                    config = new_config
+                changed = self._configuration(revision)
+                if changed is not None:
+                    settings, revision, config = changed
+                    recognizer = _HandGestures(config, settings.profiles)
+                    profile = self._resolver.resolve(settings, "")
                 started = time.perf_counter()
-                result = recognizer.process(sample)
+                result, hand_metrics = recognizer.process(hands, profile)
                 frame = np.full((480, 640, 3), (27, 20, 14), dtype=np.uint8)
-                draw_sample(frame, sample, config.movement_rect)
+                draw_hands(frame, hands, config.movement_rect)
                 processed.append(time.perf_counter())
                 span = processed[-1] - processed[0]
                 self._publish(session, frame, result, {
                     "fps": (len(processed) - 1) / span if span > 0 else 0.,
                     "latency_ms": (time.perf_counter() - started) * 1000,
-                    "hand_detected": bool(sample.landmarks), "replay": True,
-                }, ("default", "关键点回放 · 桌面输入已关闭"))
+                    **hand_metrics, "replay": True,
+                }, (profile, "关键点回放 · 桌面输入已关闭"))
         except Exception as exc:
             log.exception("replay_failed")
             session.error = str(exc)
         finally:
             session.stop.set()
 
+    @Slot()
     def _poll(self):
         with self._gate:
             session = self._session
@@ -449,17 +549,14 @@ class GestureRuntime(QObject):
             frame, result, metrics, profile = (
                 session.frame, session.result, session.metrics, session.profile
             )
-            session.frame = session.result = None
+            session.frame = session.result = session.profile = None
             actions = list(session.actions)
             session.actions.clear()
             discrete = list(session.discrete)
             session.discrete.clear()
             if result is not None:
                 continuous = [event for event in result.events if event.name in ("move", "drag")]
-                result = RecognitionResult(
-                    discrete + continuous, result.gesture, result.progress,
-                    result.posture, result.cursor, result.pinch_ratio,
-                )
+                result = replace(result, events=discrete + continuous)
             if session.ready and self.state == "starting":
                 self._set_state("preview")
             finished = session.thread is not None and not session.thread.is_alive()
@@ -472,11 +569,11 @@ class GestureRuntime(QObject):
                 self._set_state("error" if session.error else "stopped")
         if frame is not None:
             self.frame_ready.emit(frame)
+        if profile:
+            self.profile_changed.emit(*profile)
         if result is not None:
             self.result_ready.emit(result)
             self.metrics_changed.emit(metrics)
-        if profile:
-            self.profile_changed.emit(*profile)
         for action in actions:
             self.action_performed.emit(action)
         if finished and session.error:

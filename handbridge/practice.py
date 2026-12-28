@@ -4,6 +4,8 @@ from PySide6.QtCore import QPointF, QRectF, Qt
 from PySide6.QtGui import QColor, QFont, QPainter, QPen
 from PySide6.QtWidgets import QWidget
 
+from .profiles import COMBO_LABELS
+
 
 class PracticeCanvas(QWidget):
     """Render the recognized cursor and consume semantic events locally."""
@@ -16,6 +18,7 @@ class PracticeCanvas(QWidget):
         self.clicks = 0
         self.drops = 0
         self.scroll_total = 0.0
+        self.zoom = 100
         self.dragging = False
         self.box = QPointF(0.23, 0.55)
         self.feedback = "将手移入画面，尝试捏合单击"
@@ -24,6 +27,7 @@ class PracticeCanvas(QWidget):
         self.cursor = None
         self.clicks = self.drops = 0
         self.scroll_total = 0.0
+        self.zoom = 100
         self.dragging = False
         self.box = QPointF(0.23, 0.55)
         self.feedback = "练习已重置，先试试点击圆形目标"
@@ -69,6 +73,15 @@ class PracticeCanvas(QWidget):
                 delta = event.data.get("amount", event.data.get("delta", 0))
                 self.scroll_total += float(delta)
                 self.feedback = "滚动已响应，页面内容只在练习区内移动"
+            elif event.name == "custom_combo":
+                self.feedback = f"组合成功 · {event.data['name']}"
+            elif event.name in COMBO_LABELS:
+                if event.name in {"combo_spread", "combo_together"}:
+                    step = 10 if event.name == "combo_spread" else -10
+                    self.zoom = max(50, min(200, self.zoom + step))
+                    self.feedback = f"{COMBO_LABELS[event.name]} · 练习缩放 {self.zoom}%"
+                else:
+                    self.feedback = f"组合成功 · {COMBO_LABELS[event.name]}"
         if self.dragging and self.cursor is not None:
             self.box = QPointF(*self.cursor)
         if self.cursor is None:
@@ -88,6 +101,13 @@ class PracticeCanvas(QWidget):
         painter.setPen(QColor("#92a5bd"))
         painter.drawText(QRectF(20, 16, width - 40, 32), Qt.AlignmentFlag.AlignLeft,
                          f"点击 {self.clicks} 次    ·    拖放 {self.drops} 次    ·    滚动 {self.scroll_total:.1f}")
+        zoom_center = QPointF(width * .74, height * .25)
+        painter.setBrush(QColor("#342b26"))
+        painter.setPen(QPen(QColor("#ffb965"), 2))
+        radius = min(36., height * .08) * self.zoom / 100
+        painter.drawEllipse(zoom_center, radius, radius)
+        painter.drawText(QRectF(zoom_center.x() - 54, zoom_center.y() - 14, 108, 28),
+                         Qt.AlignmentFlag.AlignCenter, f"{self.zoom}%")
         center = QPointF(width * 0.23, height * 0.29)
         painter.setBrush(QColor("#123946"))
         painter.setPen(QPen(QColor("#48d7df"), 2))

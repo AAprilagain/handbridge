@@ -3,6 +3,9 @@ QMainWindow, QDialog, QWizard { background: #0b1220; color: #e6edf7; }
 QWidget { color: #e6edf7; }
 QWidget#central { background: #0b1220; }
 QFrame#topbar { background: #101a2b; border-bottom: 1px solid #233149; }
+QFrame#desktopBar { background: #101d30; border: 1px solid #37536b; border-radius: 12px; }
+QFrame#desktopBar QPushButton { padding: 6px 10px; }
+QLabel#desktopState { color: #6ae2c0; font-weight: 600; }
 QFrame#sidebar { background: #101a2b; border-right: 1px solid #233149; }
 QFrame#card { background: #121e30; border: 1px solid #26364e; border-radius: 12px; }
 QFrame#bottomBar { background: #101a2b; border-top: 1px solid #233149; }
@@ -14,9 +17,14 @@ QLabel#muted { color: #91a4be; }
 QLabel#eyebrow { font-size: 11px; color: #91a4be; }
 QLabel#metric { color: #48d7df; font-size: 15px; font-weight: 600; }
 QLabel#gesture { color: #64dce3; font-size: 23px; font-weight: 600; }
+QLabel#handLeft, QLabel#handRight { padding: 7px 10px; border-radius: 6px; font-weight: 600; }
+QLabel#handLeft { color: #55dce8; background: #102f3e; }
+QLabel#handRight { color: #ffb965; background: #342b26; }
 QLabel#status { color: #91a4be; background: #1b2b41; border-radius: 14px; padding: 6px 14px; }
 QLabel#status[active="true"] { color: #6ae2c0; background: #113b38; }
 QLabel#dirty { color: #f8c77a; }
+QLabel#ruleError { color: #ffb49d; }
+QPushButton#stepButton { padding: 5px 7px; }
 QLabel#video { background: #080f1b; border: 1px solid #26364e; border-radius: 10px; color: #91a4be; font-size: 16px; }
 QLabel#notice { color: #88dce3; background: #12323d; border: 1px solid #23515c; border-radius: 8px; padding: 10px; }
 QPushButton { background: #1b2b42; border: 1px solid #31435f; border-radius: 7px; padding: 8px 14px; color: #dce7f5; min-height: 20px; }
@@ -25,6 +33,7 @@ QPushButton:pressed { background: #12243b; }
 QPushButton:disabled { background: #142034; color: #52627a; border-color: #243248; }
 QPushButton#primary { background: #27b8c4; color: #061924; border: 1px solid #4fdae0; font-weight: 600; }
 QPushButton#primary:hover { background: #58d5dc; }
+QPushButton#mappingTab:checked { color: #64dce3; background: #12313e; border-color: #368c97; }
 QPushButton#primary:disabled { background: #1b4550; color: #64818a; border-color: #28505c; }
 QPushButton#danger { color: #f0afac; }
 QPushButton#nav { text-align: left; padding: 12px 16px; border: none; background: transparent; color: #94a8c1; font-size: 14px; }

@@ -2,6 +2,8 @@
 
 from dataclasses import replace
 from math import cos, pi, sin
+from random import Random
+from statistics import mean, pstdev
 
 import pytest
 
@@ -93,6 +95,44 @@ def test_click_is_emitted_on_release_without_waiting_for_a_double_click():
     assert clicks[0].data["x"] == pytest.approx(result.cursor[0], abs=1e-9)
     assert clicks[0].data["y"] == pytest.approx(result.cursor[1], abs=1e-9)
     assert "click" not in names(recognizer.process(hand(0.3, pinch=0.6)))
+
+
+@pytest.mark.parametrize("fps", [15, 20, 30, 60])
+def test_clean_short_taps_click_on_first_clear_release_and_keep_the_anchor(fps):
+    recognizer = GestureRecognizer()
+    anchor = recognizer.process(hand(-1 / fps, pinch=.8)).cursor
+    for tap, expected in enumerate(("click", "double_click")):
+        start = tap * .30
+        frames = max(3, round(.15 * fps))
+        for i in range(frames):
+            assert not recognizer.process(hand(start + i / fps, pinch=.1)).events
+        released = recognizer.process(hand(start + frames / fps, pinch=.7))
+        assert names(released) == [expected]
+        assert released.cursor == anchor
+        following = recognizer.process(hand(start + (frames + 1) / fps, pinch=.7))
+        assert names(following) == ["move"]
+
+
+@pytest.mark.parametrize("case", ["disabled", "buffer", "weak", "uncertain", "gap", "long"])
+def test_borderline_releases_still_need_two_open_frames(case):
+    recognizer = GestureRecognizer(GestureConfig(fast_tap=case != "disabled"))
+    recognizer.process(hand(-.03, pinch=.8))
+    for i in range(9 if case == "long" else 3):
+        ratio = .3 if i == 1 and case == "buffer" else .1
+        assert not recognizer.process(hand(i * .04, pinch=ratio)).events
+    t = {"gap": .22, "long": .36}.get(case, .12)
+    posture = "neutral" if case == "uncertain" else "pointer"
+    assert not recognizer.process(hand(t, posture, pinch=.41 if case == "weak" else .8)).events
+    assert names(recognizer.process(hand(t + .04, pinch=.8))) == ["click"]
+
+
+def test_default_drag_starts_at_half_a_second_and_releases_immediately():
+    recognizer = GestureRecognizer()
+    recognizer.process(hand(-.03, pinch=.8))
+    for i in range(10):
+        assert not recognizer.process(hand(i / 20, pinch=.1)).events
+    assert names(recognizer.process(hand(.50, pinch=.1))) == ["drag_start"]
+    assert names(recognizer.process(hand(.55, pinch=.8))) == ["drag_end"]
 
 
 def test_second_tap_within_window_becomes_double_click_after_a_first_click():
@@ -271,10 +311,32 @@ def test_cursor_stays_normalized_and_smoothing_uses_elapsed_time():
     assert end_positions[1] == pytest.approx(end_positions[2], abs=1e-10)
 
 
+@pytest.mark.parametrize("fps", [15, 20, 30, 60])
+def test_default_cursor_tracks_a_sweep_quickly_and_filters_stationary_noise(fps):
+    recognizer = GestureRecognizer()
+    lag = []
+    # A one-screen-width-per-second sweep makes normalized lag equal to seconds.
+    for i in range(-10, fps // 2 + 1):
+        t = i / fps
+        sample = hand(t, x=.4 + .6 * max(0, t))
+        target = (sample.landmarks[8].x - .2) / .6
+        cursor = recognizer.process(sample).cursor[0]
+        if t >= .15:
+            lag.append(abs(target - cursor))
+    assert mean(lag) < .025
+
+    recognizer.reset()
+    rng = Random(123)
+    noise = [rng.gauss(0, .004) for _ in range(500)]
+    output = [recognizer.process(hand(i / fps, x=.5 + .6 * delta)).cursor[0]
+              for i, delta in enumerate(noise)]
+    assert pstdev(output[10:]) < .65 * pstdev(noise[10:])
+
+
 @pytest.mark.parametrize("config", [
     {"smoothing": 0}, {"smoothing": 1.5}, {"pinch_close": 0.5},
     {"movement_rect": (0.8, 0.1, 0.2, 0.9)}, {"drag_hold": -1},
-    {"swipe_window": float("nan")},
+    {"swipe_window": float("nan")}, {"fast_tap": "true"},
 ])
 def test_invalid_configuration_is_rejected(config):
     with pytest.raises(ValueError):
@@ -527,8 +589,9 @@ def test_short_fist_flicker_freezes_then_returns_to_same_pinch():
     assert names(recognizer.process(hand(.16, pinch=.8))) == ["click"]
 
 
-def test_scroll_requires_new_confirmation_after_every_pose_break():
-    recognizer = GestureRecognizer()
+@pytest.mark.parametrize("hold", [.15, .20])
+def test_scroll_requires_new_confirmation_after_every_pose_break(hold):
+    recognizer = GestureRecognizer(GestureConfig(scroll_hold=hold))
     recognizer.process(hand(0, pinch=.8))
     for t, y in [(.03, .7), (.23, .7), (.26, .6)]:
         result = recognizer.process(hand(t, "two_finger_scroll", y=y))
@@ -536,10 +599,10 @@ def test_scroll_requires_new_confirmation_after_every_pose_break():
     anchor = result.cursor
     assert not recognizer.process(hand(.28, "neutral")).events
     # Large relocation on re-entry must not become a scroll jump.
-    for t, y in [(.30, .9), (.45, .8), (.50, .7)]:
+    for t, y in [(.30, .9), (.30 + hold - .01, .8), (.30 + hold, .7)]:
         result = recognizer.process(hand(t, "two_finger_scroll", y=y))
         assert not result.events and result.cursor == anchor
-    assert names(recognizer.process(hand(.55, "two_finger_scroll", y=.6))) == ["scroll"]
+    assert names(recognizer.process(hand(.35 + hold, "two_finger_scroll", y=.6))) == ["scroll"]
 
 
 def test_click_recovery_cannot_accumulate_scroll_entry_time():
