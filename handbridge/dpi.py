@@ -1,15 +1,4 @@
-"""Windows DPI awareness and virtual-desktop geometry.
-
-Normalized pointer coordinates (0..1) only mean one pixel if the process agrees
-with Windows about what a pixel is. Under 125%/150% scaling an unaware process
-sees a scaled logical desktop, so gestures land a few percent away from the
-target. Calling :func:`enable_dpi_awareness` before the GUI starts makes every
-coordinate a physical pixel, and :func:`virtual_screen` reports the whole
-multi-monitor desktop, so a hand mapped to the right edge lands on the right
-monitor instead of being clamped to the primary one.
-
-Importing this module touches no device: the Win32 calls happen when invoked.
-"""
+"""Virtual-desktop geometry in physical pixels under Qt's Windows DPI context."""
 
 from __future__ import annotations
 
@@ -19,36 +8,6 @@ _SM_XVIRTUALSCREEN = 76
 _SM_YVIRTUALSCREEN = 77
 _SM_CXVIRTUALSCREEN = 78
 _SM_CYVIRTUALSCREEN = 79
-
-_DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2 = -4
-
-
-def enable_dpi_awareness() -> bool:
-    """Opt into physical pixels; returns whether any strategy succeeded.
-
-    Idempotent and safe to call after another component already set awareness.
-    Call this before creating a QApplication or importing PyAutoGUI.
-    """
-    if sys.platform != "win32":
-        return False
-    import ctypes
-
-    try:
-        if ctypes.windll.user32.SetProcessDpiAwarenessContext(
-                _DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2):
-            return True
-    except (AttributeError, OSError):
-        pass
-    try:
-        # shcore is absent before Windows 8.1; process-wide awareness is enough.
-        ctypes.windll.shcore.SetProcessDpiAwareness(2)
-        return True
-    except (AttributeError, OSError):
-        pass
-    try:
-        return bool(ctypes.windll.user32.SetProcessDPIAware())
-    except (AttributeError, OSError):
-        return False
 
 
 def virtual_screen() -> tuple[int, int, int, int]:

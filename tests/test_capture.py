@@ -1,8 +1,13 @@
 """Use child processes without cameras to verify driver isolation and termination."""
 
+import multiprocessing
+import queue
 import time
 
-from handbridge.capture import ProcessCamera
+import numpy as np
+import pytest
+
+from handbridge.capture import ProcessCamera, _FrameMailbox
 
 
 def cooperative_camera(index, frames, ready, stopped):
@@ -20,6 +25,46 @@ def blocked_camera(index, frames, ready, stopped):
 
 def never_opens(index, frames, ready, stopped):
     time.sleep(30)
+
+
+def stream_frames(index, frames, ready, stopped):
+    for i in range(1, 8):
+        frames.put((i / 10, np.full((48, 64, 3), i, dtype=np.uint8)))
+    ready.send(True)
+    ready.close()
+    stopped.wait(5)
+
+
+def test_shared_frame_skips_backlog_and_pairs_pixels_with_capture_time():
+    camera = ProcessCamera(0, _target=stream_frames)
+    try:
+        assert camera.isOpened()
+        ok, frame = camera.read()
+        assert ok and camera.timestamp == .7
+        assert frame.shape == (48, 64, 3) and np.all(frame == 7)
+        assert camera.read() == (False, None)
+    finally:
+        camera.release()
+
+
+def test_frame_snapshots_survive_overwrites_and_large_frame_fallback():
+    slot = _FrameMailbox(multiprocessing.get_context("spawn"), capacity=60)
+    try:
+        source = np.arange(60, dtype=np.uint8).reshape(4, 5, 3)
+        slot.put((.1, source[:, ::-1]))
+        t, first = slot.get(timeout=1)
+        assert t == .1 and np.array_equal(first, source[:, ::-1])
+        for t, shape in [(.2, (3, 4, 3)), (.3, (5, 6, 3)), (.4, (4, 5, 3))]:
+            next_frame = np.full(shape, 128, dtype=np.uint8)
+            slot.put((t, next_frame))
+            stamp, received = slot.get(timeout=1)
+            assert stamp == t and np.array_equal(received, next_frame)
+        assert np.array_equal(first, source[:, ::-1])
+        with pytest.raises(queue.Empty):
+            slot.get(timeout=.02)
+    finally:
+        slot.messages.close()
+        slot.messages.join_thread()
 
 
 def test_camera_transports_timestamp_and_releases_cooperatively():

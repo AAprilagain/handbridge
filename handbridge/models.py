@@ -18,6 +18,18 @@ class HandSample:
 
 
 @dataclass(frozen=True)
+class HandFrame:
+    """The control hand (empty if unavailable) and any preview-only hands."""
+
+    primary: HandSample
+    others: tuple[HandSample, ...] = ()
+
+    @property
+    def visible(self) -> tuple[HandSample, ...]:
+        return (self.primary, *self.others) if self.primary.landmarks else self.others
+
+
+@dataclass(frozen=True)
 class GestureEvent:
     name: str
     timestamp: float
@@ -35,3 +47,4 @@ class RecognitionResult:
     # hand posture was measurable. The UI plots it against the thresholds so
     # users can see "why it did not click" instead of guessing.
     pinch_ratio: float | None = None
+    combo_hint: str = ""

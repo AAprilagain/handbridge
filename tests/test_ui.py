@@ -107,12 +107,157 @@ def test_practice_click_stays_on_target_while_fingers_bend(application, fps):
 
 def test_advanced_gestures_are_explicitly_enabled_and_saved(window):
     assert not window.setting_advanced.isChecked()
-    assert window.spin_fields["scroll_hold"].value() == .2
     window.setting_advanced.setChecked(True)
     assert window.draft.advanced_gestures
     assert window._save()
     assert window.runtime.applied.advanced_gestures
     assert window.store.load().advanced_gestures
+
+
+def test_response_defaults_and_custom_confirmation_settings_are_saved(window):
+    assert window.setting_fast_tap.isChecked()
+    assert window.spin_fields["scroll_hold"].value() == .15
+    assert window.spin_fields["drag_hold"].value() == .50
+    window.setting_fast_tap.setChecked(False)
+    window.spin_fields["scroll_hold"].setValue(.20)
+    window.spin_fields["drag_hold"].setValue(.65)
+    assert window._save()
+    saved = window.store.load()
+    assert not saved.fast_tap and not window.runtime.applied.fast_tap
+    assert (saved.scroll_hold, saved.drag_hold) == (.20, .65)
+
+
+def test_dashboard_distinguishes_control_hand_and_resets_missing_side(window):
+    window._on_metrics({"hand_count": 2, "handedness": "Right",
+                        "hand_gestures": {"Left": "open", "Right": "fist"}})
+    left, right = window.hand_labels["Left"], window.hand_labels["Right"]
+    assert "左手" in left.text() and "张掌" in left.text() and "操作手" not in left.text()
+    assert "右手" in right.text() and "握拳" in right.text() and "操作手" in right.text()
+    window._on_metrics({"hand_count": 1, "handedness": "Left", "hand_gestures": {"Left": "move"}})
+    assert "未检测" in right.text() and "操作手" in left.text()
+    window._on_status("stopped")
+    assert "操作手" not in left.text() and "等待" in window.hand_metric.text()
+
+
+def test_dual_mapping_edits_are_drafts_and_zoom_preserves_custom_action(window):
+    window.mapping_tabs.button(1).click()
+    assert window.mapping_table.rowCount() == 6
+    assert window.setting_combo.isChecked()
+    spread = window.mapping_table.cellWidget(2, 1)
+    spread.setCurrentIndex(spread.findData("press_space"))
+    window.zoom_button.click()
+    draft = window.draft.profiles["default"]
+    assert draft["combo_spread"] == "press_space" and draft["combo_together"] == "zoom_out"
+    assert window.settings.profiles["default"]["combo_together"] == "do_nothing"
+    window.setting_combo.setChecked(False)
+    window._revert()
+    assert window.setting_combo.isChecked()
+    window.zoom_button.click()
+    window.spin_fields["combo_hold"].setValue(.25)
+    assert window._save()
+    saved = window.store.load()
+    assert saved.combo_hold == .25 and saved.profiles["default"]["combo_spread"] == "zoom_in"
+    assert saved.profiles["browser"]["combo_spread"] == "do_nothing"
+    window.mapping_tabs.button(0).click()
+    assert window.setting_combo.isHidden()
+
+
+def test_coalesced_combination_feedback_and_practice_zoom_are_local(window):
+    window._navigate(2)
+    window._on_result(RecognitionResult([GestureEvent("combo_spread", 1.)], "combo_palms"))
+    assert window.gesture_source.text() == "双手组合"
+    assert "分开" in window.gesture_label.text() and "未配置" in window.gesture_label.text()
+    assert window.practice.zoom == 110
+    window._on_result(RecognitionResult([], "combo_palms"))
+    assert window.practice.zoom == 110
+    window._on_result(RecognitionResult([GestureEvent("combo_together", 2.)], "combo_together"))
+    assert window.practice.zoom == 100
+    assert ("control", True) not in window.runtime.calls
+
+
+def test_custom_combination_editor_record_reorder_save_and_remove(window, monkeypatch):
+    from PySide6.QtCore import Qt
+    from PySide6.QtTest import QTest
+    from PySide6.QtWidgets import QMessageBox
+
+    from handbridge.combo_editor import ComboEditor
+
+    window._navigate(1)
+    window.mapping_tabs.button(2).click()
+    assert not window.add_combo_button.isHidden() and window.mapping_table.isHidden()
+    window.show()
+
+    def create(editor):
+        editor.show()
+        QApplication.processEvents()
+        editor.name.setText("放映")
+        editor.record.click()
+        QTest.keyClick(editor.hotkey, Qt.Key.Key_F5, Qt.KeyboardModifier.ShiftModifier)
+        assert editor.hotkey.text() == "shift+f5"
+        editor.add_step.click()
+        editor.table.cellWidget(1, 3).setValue(.45)
+        editor._change(1, -1)
+        editor.add_step.click()
+        editor._change(2, 0)
+        editor.timeout.setValue(1.25)
+        editor.cooldown.setValue(.80)
+        editor.done_button.click()
+        return editor.result()
+
+    monkeypatch.setattr(ComboEditor, "exec", create)
+    window.add_combo_button.click()
+    page = window.custom_page
+    assert window._dirty and page.table.rowCount() == 1
+    assert "custom_combos" not in window.settings.profiles["default"]
+    assert window._save()
+    saved = window.store.load()
+    assert saved == window.runtime.applied
+    rule = saved.profiles["default"]["custom_combos"][0]
+    assert rule["steps"] == [{"left": "open", "right": "pointer", "hold": .45},
+                             {"left": "fist", "right": "pointer", "hold": .25}]
+    assert (rule["timeout"], rule["cooldown"]) == (1.25, .8)
+    assert "custom_combos" not in saved.profiles["browser"]
+
+    def edit(editor):
+        editor.enabled.setChecked(False)
+        editor.hotkey.setText("ctrl+shift+p")
+        editor.accept()
+        return editor.result()
+
+    monkeypatch.setattr(ComboEditor, "exec", edit)
+    page.edit(0)
+    assert not page.rules[0]["enabled"] and page.rules[0]["hotkey"] == "ctrl+shift+p"
+    window._revert()
+    assert page.rules == [rule]
+    monkeypatch.setattr(QMessageBox, "question", lambda *args: QMessageBox.StandardButton.Yes)
+    page._remove(0)
+    assert window._dirty and page.table.isHidden()
+    assert window._save()
+    assert "custom_combos" not in window.store.load().profiles["default"]
+
+
+def test_custom_editor_validation_and_coalesced_feedback(window):
+    from handbridge.combo_editor import ComboEditor
+
+    editor = ComboEditor([], parent=window)
+    editor.name.setText("保存")
+    editor.hotkey.setText("ctrl++x")
+    editor.accept()
+    assert editor.error.text() and not editor.result()
+    editor.hotkey.setText("ctrl+s")
+    editor.accept()
+    window._custom_changed(editor.rules)
+    assert window._save()
+    window._navigate(2)
+    window._on_result(RecognitionResult([], "custom_pending", .5, combo_hint="保存 · 第 1/1 步"))
+    assert window.progress.value() == 50
+    assert "第 1/1 步" in window.practice_gesture.text()
+    window._on_result(RecognitionResult([GestureEvent("custom_combo", 1., {"name": "保存"})]))
+    assert window.gesture_source.text() == "自定义组合"
+    assert window.gesture_label.text() == "保存"
+    assert "保存 → CTRL+S" in window.action_label.text()
+    assert "保存" in window.practice.feedback
+    assert ("control", True) not in window.runtime.calls
 
 
 def test_swipe_readiness_feedback_is_distinct_from_disabled_rest(window):
@@ -162,14 +307,94 @@ def window(application, tmp_path):
     application.processEvents()
 
 
-def test_camera_failure_never_shows_control_enabled(window):
-    window._start()
+def test_camera_failure_cancels_direct_control_and_retry_needs_a_fresh_request(window):
+    window.control_button.click()
     assert window.runtime.state == "starting"
     assert not window.control_button.isEnabled()
     window.runtime.set_state("error")
     assert window.start_button.isEnabled()
-    assert not window.control_button.isEnabled()
+    assert window.control_button.text() == "重试手势控制"
     assert "故障" in window.status_badge.text()
+    assert not window.desktop_bar.isVisible() and not window.isMinimized()
+    window.start_button.click()
+    window.runtime.set_state("preview")
+    QApplication.processEvents()
+    assert ("control", True) not in window.runtime.calls
+    assert window.runtime.state == "preview"
+
+
+def test_one_click_waits_for_live_frame_and_bar_does_not_take_focus(window):
+    from PySide6.QtCore import Qt
+
+    window.show()
+    window.control_button.click()
+    assert window.runtime.calls == ["start"]
+    assert not window.isMinimized() and not window.desktop_bar.isVisible()
+    window.runtime.set_state("preview")
+    QApplication.processEvents()
+    assert window.runtime.calls == ["start", ("control", True)]
+    bar = window.desktop_bar
+    assert window.isMinimized() and bar.isVisible()
+    assert bar.windowFlags() & Qt.WindowType.WindowDoesNotAcceptFocus
+    assert bar.testAttribute(Qt.WidgetAttribute.WA_ShowWithoutActivating)
+    assert not window.runtime.preview_visible
+    window.runtime.profile_changed.emit("browser", "阅读 - Edge")
+    window.runtime.result_ready.emit(RecognitionResult([], "move"))
+    assert "网页浏览器" in bar.detail.text() and "食指移动" in bar.detail.text()
+    window.pause_control()
+    assert window.runtime.state == "paused"
+    assert bar.pause.text() == "继续" and "已暂停" in bar.title.text()
+    bar.pause.click()
+    assert window.runtime.state == "controlling"
+    bar.pause.click()
+    assert window.runtime.state == "paused"
+    bar.back.click()
+    assert window.runtime.state == "preview" and not bar.isVisible()
+    assert not window.isMinimized() and window.runtime.preview_visible
+    assert window.runtime.calls.count("start") == 1
+
+
+@pytest.mark.parametrize("method", ["hotkey", "page", "stop", "cancel", "queued"])
+def test_pending_desktop_control_can_be_cancelled_before_first_frame(window, method):
+    window.control_button.click()
+    if method == "hotkey":
+        window.pause_control()
+    elif method == "page":
+        window._navigate(2)
+        window._navigate(0)
+    elif method == "stop":
+        window.stop_button.click()
+        window.runtime.set_state("stopped")
+        window._start()
+    elif method == "cancel":
+        window.pause_button.click()
+    else:
+        window.runtime.set_state("preview")
+        window.pause_control()
+    window.runtime.set_state("preview")
+    QApplication.processEvents()
+    assert ("control", True) not in window.runtime.calls
+    assert not window.isMinimized() and not window.desktop_bar.isVisible()
+
+
+@pytest.mark.parametrize("method", ["taskbar", "bar_close", "error", "stop"])
+def test_dashboard_recovery_is_disarmed(window, method):
+    window.show()
+    window.runtime.set_state("preview")
+    window.control_button.click()
+    assert window.runtime.state == "controlling" and window.desktop_bar.isVisible()
+    if method == "taskbar":
+        window.showNormal()
+    elif method == "bar_close":
+        window.desktop_bar.close()
+    elif method == "stop":
+        window.desktop_bar.stop.click()
+        assert window.runtime.calls[-1] == "stop"
+    else:
+        window.runtime.set_state("error")
+    QApplication.processEvents()
+    assert not window.desktop_bar.isVisible() and not window.isMinimized()
+    assert window.runtime.preview_visible and window.runtime.state != "controlling"
 
 
 def test_preview_action_feedback_never_arms_or_calls_input(window):

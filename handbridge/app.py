@@ -13,11 +13,6 @@ def main(argv=None):
     import multiprocessing
 
     multiprocessing.freeze_support()
-    # Must run before the QApplication exists: Windows then reports physical
-    # pixels, so a normalized gesture coordinate means the same pixel it lands on.
-    from .dpi import enable_dpi_awareness
-
-    enable_dpi_awareness()
     parser = argparse.ArgumentParser(description="HandBridge 手势控制工作台")
     parser.add_argument("--smoke", action="store_true", help="不启用摄像头或桌面输入的界面检查")
     parser.add_argument("--demo", action="store_true", help="回放内置模拟关键点，禁止桌面输入")
@@ -25,6 +20,7 @@ def main(argv=None):
     parser.add_argument("--screenshot", type=Path, help="保存主窗口截图")
     parser.add_argument("--exit-after", type=float, help="指定秒数后关闭，用于自动验证")
     parser.add_argument("--no-hotkey", action="store_true", help="不注册 Windows 全局暂停键")
+    parser.add_argument("--console-launch", action="store_true", help="关闭启动脚本窗口时一起退出")
     parser.add_argument("--check-model", action="store_true", help="使用空白图像检查本地模型，不访问摄像头")
     parser.add_argument("--check-capture-process", action="store_true", help="检查模拟采集子进程，不访问摄像头")
     args = parser.parse_args(argv)
@@ -80,6 +76,8 @@ def main(argv=None):
         except Exception:
             logging.exception("tasks_model_smoke=failed")
             return 2
+    # Qt's Windows plugin sets per-monitor V2 once. Calling the process DPI
+    # APIs before this point locks the context and makes Qt report access denied.
     app = QApplication.instance() or QApplication(sys.argv[:1])
     # Windows' offscreen plugin does not enumerate system fonts. Native desktop
     # launches use normal Qt font discovery; CI/QA reads (never bundles) OS fonts.
@@ -91,12 +89,22 @@ def main(argv=None):
     app.setOrganizationName("HandBridge")
     app.setFont(QFont("Microsoft YaHei UI", 10))
     window = MainWindow(settings=store.load(), store=store)
+    console = None
+    if args.console_launch and sys.platform == "win32":
+        from .console import ConsoleSession
+
+        console = ConsoleSession(window.runtime)
+        window.entering_desktop.connect(console.minimize)
+        print("HandBridge 已启动。关闭此窗口将退出程序，未保存的编辑会丢失。", flush=True)
     hotkey = None
     if not args.no_hotkey and not args.smoke:
-        hotkey = PauseHotkey(app, window.runtime.pause)
+        hotkey = PauseHotkey(app, window.pause_control)
         app.aboutToQuit.connect(hotkey.close)
         if not hotkey.registered:
-            window.statusBar().showMessage("全局暂停键注册失败，请使用界面的暂停按钮。")
+            window.shortcut_label.setText("全局暂停键不可用 · 请使用浮条暂停")
+            window.statusBar().showMessage("全局暂停键注册失败，请使用界面或浮条的暂停按钮。")
+    else:
+        window.shortcut_label.setText("全局暂停键未启用 · 请使用界面暂停")
     window.show()
     if getattr(store, "last_error", None):
         window.statusBar().showMessage(f"设置未加载，当前使用默认配置：{store.last_error}")
@@ -126,6 +134,8 @@ def main(argv=None):
         # can crash a frozen application after an otherwise successful replay.
         window.deleteLater()
         QCoreApplication.sendPostedEvents(None, QEvent.Type.DeferredDelete)
+        if console:
+            console.close()
 
 
 if __name__ == "__main__":

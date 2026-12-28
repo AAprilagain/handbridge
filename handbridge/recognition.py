@@ -12,8 +12,8 @@ Timing rules that make a pinch feel like a mouse button:
   click" delay; a second tap inside the window becomes ``double_click`` and the
   first click is already on its way, which is exactly what Windows needs to
   coalesce the pair into ``WM_LBUTTONDBLCLK``;
-* a release shorter than one frame of real intent (or full of flicker) is
-  discarded instead of becoming a click;
+* a clean short pinch can click on its first clear release. Other taps
+  need confirmation and very short single-frame closures are discarded.
 * ending a drag is eager on purpose: a stuck mouse button is worse than a
   dropped drag.
 """
@@ -48,7 +48,9 @@ def filter_tuning(smoothing: float) -> tuple[float, float]:
     small values are calmer. The rest cutoff and the speed response both rise
     with it, so a responsive slider setting is also a fast one.
     """
-    return 0.6 + 4.4 * smoothing, 0.3 + 1.5 * smoothing
+    # Speed is measured in normalized screen widths/heights per second. Keep
+    # the rest cutoff low, but let a deliberate sweep raise it within a frame.
+    return 0.55 + 3.8 * smoothing, 0.3 + 20.0 * smoothing
 
 
 @dataclass
@@ -57,9 +59,9 @@ class GestureConfig:
     smoothing: float = 0.35
     pinch_close: float = 0.22
     pinch_open: float = 0.38
-    drag_hold: float = 0.65
+    drag_hold: float = 0.50
     double_click_interval: float = 0.3
-    scroll_hold: float = 0.2
+    scroll_hold: float = 0.15
     advanced_gestures: bool = False
     scroll_sensitivity: float = 12.0
     swipe_window: float = 0.28
@@ -72,17 +74,25 @@ class GestureConfig:
     transition_cooldown: float = 0.4
     release_debounce: float = 0.12
     max_tracking_gap: float = 0.75
-    # Release confirmation: this many consecutive open frames settle a tap.
+    # Standard release confirmation for uncertain taps.
     pinch_confirm: int = 2
     # A pinch shorter than this is tremor, not intent.
     min_tap: float = 0.06
     # Radius (of the movement rectangle) in which a second tap is the second
     # half of a double click rather than an independent click.
     click_snap: float = 0.02
+    fast_tap: bool = True
+    combo_enabled: bool = True
+    combo_hold: float = .20
+    combo_distance: float = .12
 
     def __post_init__(self) -> None:
         if type(self.advanced_gestures) is not bool:
             raise ValueError("advanced_gestures 必须为布尔值")
+        if type(self.fast_tap) is not bool:
+            raise ValueError("fast_tap 必须为布尔值")
+        if type(self.combo_enabled) is not bool:
+            raise ValueError("combo_enabled 必须为布尔值")
         left, top, right, bottom = self.movement_rect
         if not (0 <= left < right <= 1 and 0 <= top < bottom <= 1):
             raise ValueError("活动区域必须位于 0..1 内，且宽度和高度大于零")
@@ -95,6 +105,7 @@ class GestureConfig:
             "swipe_window", "swipe_distance", "swipe_speed", "swipe_cooldown",
             "swipe_stable", "transition_hold", "transition_grace", "transition_cooldown",
             "release_debounce", "max_tracking_gap", "min_tap", "click_snap",
+            "combo_hold", "combo_distance",
         ):
             value = getattr(self, name)
             if not isfinite(value) or value <= 0:
@@ -176,6 +187,7 @@ class GestureRecognizer:
         self._last_timestamp: float | None = None
         self._pinch_since: float | None = None
         self._pinch_frames = 0
+        self._clean_pinch = False
         self._release_at: float | None = None
         self._open_frames = 0
         self._dragging = False
@@ -279,6 +291,7 @@ class GestureRecognizer:
     def _end_pinch(self, timestamp: float, cursor: tuple[float, float]) -> None:
         self._pinch_since = None
         self._pinch_frames = 0
+        self._clean_pinch = False
         self._release_at = None
         self._open_frames = 0
         self._dragging = False
@@ -349,6 +362,17 @@ class GestureRecognizer:
                                  {"x": first[0], "y": first[1], "prior": 1})]
         self._last_click = (timestamp, position)
         return [GestureEvent("click", timestamp, {"x": position[0], "y": position[1]})]
+
+    def _can_confirm_tap_early(self, posture: str, ratio: float, elapsed: float) -> bool:
+        # Accept an early release only for a short, uninterrupted closure
+        # followed by an unambiguous return to pointing. Keep the normal
+        # confirmation near the drag threshold or after any uncertain frame.
+        return (
+            self.config.fast_tap and self.config.pinch_confirm == 2
+            and self._clean_pinch and self._pinch_frames >= 3
+            and self.config.min_tap <= elapsed <= min(.30, self.config.drag_hold * .75)
+            and posture == "pointer" and ratio >= self.config.pinch_open * PINCH_PREPARE_FACTOR
+        )
 
     def _transition(self, posture: str, timestamp: float) -> list[GestureEvent]:
         config = self.config
@@ -503,6 +527,8 @@ class GestureRecognizer:
 
         if interacting:
             self._clear_competitors()
+            if not pinch_pose or dt > PINCH_HISTORY + 1e-9:
+                self._clean_pinch = False
             expired = (self._ambiguous_since is not None
                        and timestamp - self._ambiguous_since >= AMBIGUITY_GRACE - 1e-9)
             if expired or not pinch_pose:
@@ -536,15 +562,19 @@ class GestureRecognizer:
                                                dict(zip(("x", "y"), cursor))))
                     self._debounce_until = timestamp + self.config.release_debounce
                     self._end_pinch(timestamp, cursor)
-                elif self._open_frames >= self.config.pinch_confirm:
+                elif (self._open_frames >= self.config.pinch_confirm
+                      or self._can_confirm_tap_early(posture, pinch_ratio, elapsed)):
                     events.extend(self._finish_tap(timestamp, cursor))
                     self._end_pinch(timestamp, cursor)
+                else:
+                    self._clean_pinch = False
                 return RecognitionResult(events, events[-1].name if events else "pinch",
                                          posture=posture, cursor=cursor,
                                          pinch_ratio=pinch_ratio)
             self._release_at = None
             self._open_frames = 0
             self._pinch_frames += 1
+            self._clean_pinch = self._clean_pinch and pinch_closed
             cursor = self._pinch_cursor
             if elapsed + 1e-9 >= self.config.drag_hold:
                 name = "drag" if self._dragging else "drag_start"
@@ -587,6 +617,7 @@ class GestureRecognizer:
             if second or timestamp >= self._debounce_until:
                 self._pinch_since = timestamp
                 self._pinch_frames = 1
+                self._clean_pinch = True
                 self._release_at = None
                 self._open_frames = 0
                 self._scroll_kind = ""

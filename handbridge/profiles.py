@@ -7,6 +7,7 @@ when :meth:`ProfileResolver.resolve` is called without an explicit title.
 from __future__ import annotations
 
 import json
+import math
 import re
 from copy import deepcopy
 from pathlib import Path
@@ -24,6 +25,29 @@ PROFILE_LABELS = {
     "WPS": "WPS / 演示文稿",
 }
 
+COMBO_GROUPS = {
+    "同时": {
+        "combo_left_open": "左手张掌 ＋ 右手握拳",
+        "combo_right_open": "左手握拳 ＋ 右手张掌",
+    },
+    "移动": {
+        "combo_spread": "双掌向外分开",
+        "combo_together": "双掌向内靠近",
+    },
+    "顺序": {
+        "combo_open": "双手握拳 → 双手张掌",
+        "combo_close": "双手张掌 → 双手握拳",
+    },
+}
+COMBO_LABELS = {key: label for group in COMBO_GROUPS.values() for key, label in group.items()}
+
+POSE_LABELS = {
+    "open": "张掌", "fist": "握拳", "pointer": "伸食指",
+    "two_finger_scroll": "伸食指和中指", "pinch": "捏合", "middle_scroll": "只伸中指",
+}
+MAX_STEPS = 8
+MAX_RULES = 32
+
 GESTURE_LABELS = {
     "move": "食指移动",
     "click": "捏合单击",
@@ -38,6 +62,7 @@ GESTURE_LABELS = {
     "swipe_down": "向下挥手",
     "fist_open": "握拳 → 张掌",
     "open_fist": "张掌 → 握拳",
+    **COMBO_LABELS,
 }
 
 ACTION_LABELS = {
@@ -50,6 +75,8 @@ ACTION_LABELS = {
     "mouse_down_left": "按住左键",
     "mouse_up_left": "释放左键",
     "scroll": "滚动页面",
+    "zoom_in": "放大  (Ctrl + =)",
+    "zoom_out": "缩小  (Ctrl + -)",
     "hotkey_left": "方向键 ←",
     "hotkey_right": "方向键 →",
     "hotkey_up": "方向键 ↑",
@@ -94,6 +121,7 @@ LEGACY_DEFAULT_PROFILES = {
 DEFAULT_PROFILES = {
     name: dict(_BASE, **{gesture: "do_nothing" for gesture in (
         "swipe_left", "swipe_right", "swipe_up", "swipe_down", "fist_open", "open_fist",
+        *COMBO_LABELS,
     )}) for name in PROFILE_LABELS
 }
 
@@ -121,11 +149,77 @@ def parse_hotkey(action: str) -> tuple[str, ...]:
     if not 1 <= len(keys) <= 6:
         raise ValueError("快捷键必须包含 1 至 6 个按键")
     for key in keys:
-        if key not in _SPECIAL_KEYS and not re.fullmatch(r"[a-z0-9]|f(?:[1-9]|1[0-9]|2[0-4])", key):
+        if key not in _SPECIAL_KEYS and not re.fullmatch(r"[a-z0-9=-]|f(?:[1-9]|1[0-9]|2[0-4])", key):
             raise ValueError(f"不支持的按键: {key or '(空)'}")
     if len(set(keys)) != len(keys):
         raise ValueError("快捷键不能包含重复按键")
     return keys
+
+
+def validate_custom_combos(rules):
+    """Keep definitions and shortcuts together when a profile is copied or exported."""
+    if not isinstance(rules, list) or len(rules) > MAX_RULES:
+        raise ValueError(f"每个方案最多可添加 {MAX_RULES} 条自定义组合")
+
+    def seconds(value, low, high, label):
+        if (type(value) not in (int, float) or not low <= value <= high
+                or not math.isfinite(value)):
+            raise ValueError(f"{label}应在 {low} 至 {high} 秒之间")
+
+    names, sequences = set(), {}
+    clean = deepcopy(rules)
+    for rule in clean:
+        if not isinstance(rule, dict) or set(rule) != {
+            "name", "steps", "timeout", "cooldown", "hotkey", "enabled",
+        }:
+            raise ValueError("自定义组合字段不完整或包含未知字段")
+        name = rule["name"]
+        if (not isinstance(name, str) or not 1 <= len(name.strip()) <= 32
+                or not name.isprintable() or "<" in name or ">" in name):
+            raise ValueError("请输入 1 至 32 个字符的组合名称，不含尖括号")
+        name = rule["name"] = name.strip()
+        if name in names:
+            raise ValueError(f"组合名称「{name}」重复")
+        names.add(name)
+        if type(rule["enabled"]) is not bool or not isinstance(rule["hotkey"], str):
+            raise ValueError("请检查组合开关和快捷键")
+        keys = parse_hotkey("hotkey:" + rule["hotkey"])
+        if set(keys) == {"ctrl", "alt", "space"}:
+            raise ValueError("Ctrl + Alt + Space 已用于全局暂停，请换一个快捷键")
+        rule["hotkey"] = "+".join(keys)
+        seconds(rule["timeout"], .1, 10, "步骤切换时限")
+        seconds(rule["cooldown"], 0, 10, "重复触发间隔")
+        steps = rule["steps"]
+        if not isinstance(steps, list) or not 1 <= len(steps) <= MAX_STEPS:
+            raise ValueError(f"请设置 1 至 {MAX_STEPS} 个步骤")
+        sequence = []
+        for step in steps:
+            if not isinstance(step, dict) or set(step) != {"left", "right", "hold"}:
+                raise ValueError("每步都需要左右手手型和保持时长")
+            pair = step["left"], step["right"]
+            if any(not isinstance(p, str) or p not in POSE_LABELS for p in pair):
+                raise ValueError("不支持此手型")
+            if sequence and pair == sequence[-1]:
+                raise ValueError("相邻步骤手型相同，请合并并调整保持时长")
+            seconds(step["hold"], .05, 5, "手型保持时长")
+            sequence.append(pair)
+        if rule["enabled"]:
+            for other, poses in sequences.items():
+                length = min(len(sequence), len(poses))
+                if sequence[:length] == poses[:length]:
+                    raise ValueError(f"「{name}」与「{other}」的动作相同或包含对方的完整开头，请调整手型或停用其中一个")
+            sequences[name] = sequence
+    return clean
+
+
+def action_for_event(event, profile):
+    if event.name == "custom_combo":
+        # The event identifies the rule. Only the active profile supplies keys.
+        for rule in profile.get("custom_combos", ()):
+            if rule["enabled"] and rule["name"] == event.data.get("name"):
+                return "hotkey:" + rule["hotkey"]
+        return "do_nothing"
+    return profile.get(event.name, "do_nothing")
 
 
 def compatible_actions(gesture_id: str) -> list[str]:
@@ -147,7 +241,7 @@ def compatible_actions(gesture_id: str) -> list[str]:
     return result
 
 
-def validate_profiles(profiles: dict) -> dict[str, dict[str, str]]:
+def validate_profiles(profiles: dict) -> dict[str, dict]:
     if not isinstance(profiles, dict) or not profiles or "default" not in profiles:
         raise ValueError("方案必须是包含 default 的非空字典")
     result = {}
@@ -158,6 +252,9 @@ def validate_profiles(profiles: dict) -> dict[str, dict[str, str]]:
             raise ValueError(f"方案 {name} 的映射必须是字典")
         clean = {}
         for gesture, action in mapping.items():
+            if gesture == "custom_combos":
+                clean[gesture] = validate_custom_combos(action)
+                continue
             if gesture not in GESTURE_LABELS or not isinstance(action, str):
                 raise ValueError(f"无效的手势映射: {gesture}")
             if action.startswith("hotkey:"):

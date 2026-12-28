@@ -4,8 +4,8 @@ from types import SimpleNamespace
 
 import pytest
 
-from handbridge.models import GestureEvent, HandSample, Landmark, RecognitionResult
-from handbridge.recording import LandmarkRecorder, read_recording
+from handbridge.models import GestureEvent, HandFrame, HandSample, Landmark, RecognitionResult
+from handbridge.recording import LandmarkRecorder, read_frames, read_recording
 
 HEADER = {"type": "handbridge-recording", "version": 1}
 
@@ -41,6 +41,28 @@ def test_recordings_never_overwrite_an_existing_file(tmp_path):
     with pytest.raises(FileExistsError):
         LandmarkRecorder(path)
     assert path.read_text(encoding="utf-8") == "keep me"
+
+
+def test_round_trip_preserves_both_hands_and_control_selection(tmp_path):
+    path = tmp_path / "two.jsonl"
+    left = HandSample(.5, (Landmark(.8, .5),) * 21, "Left")
+    right = HandSample(.5, (Landmark(.2, .3),) * 21, "Right")
+    recorder = LandmarkRecorder(path)
+    recorder.write(right, RecognitionResult([]), (left,))
+    recorder.close()
+    assert list(read_frames(path)) == [HandFrame(right, (left,))]
+    assert list(read_recording(path)) == [right]
+
+
+@pytest.mark.parametrize("count, timestamp", [(1, 1), (2, 0)])
+def test_secondary_samples_cannot_mix_times_or_exceed_two_hands(tmp_path, count, timestamp):
+    path = tmp_path / "bad-pair.jsonl"
+    points = [{"x": .5, "y": .6}] * 21
+    document = row(0, points)
+    document["other_hands"] = [row(timestamp, points)["sample"]] * count
+    write_rows(path, [document])
+    with pytest.raises(ValueError, match="第 2 行"):
+        list(read_frames(path))
 
 
 def test_nan_cannot_be_written_as_nonstandard_json(tmp_path):

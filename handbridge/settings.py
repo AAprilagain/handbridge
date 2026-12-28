@@ -29,11 +29,14 @@ class AppSettings:
     smoothing: float = .35
     pinch_close: float = .22
     pinch_open: float = .38
-    drag_hold: float = .65
+    drag_hold: float = .50
     double_click_interval: float = .3
     click_snap: float = .02
-    scroll_hold: float = .2
+    scroll_hold: float = .15
     advanced_gestures: bool = False
+    combo_enabled: bool = True
+    combo_hold: float = .20
+    combo_distance: float = .12
     gesture_rules_version: int = 2
     scroll_sensitivity: float = 12.
     dominant_hand: str = "Any"
@@ -42,12 +45,14 @@ class AppSettings:
     tracker_backend: str = "tasks"
     calibrated: bool = False
     audio_feedback: bool = True
+    fast_tap: bool = True
     profiles: dict = field(default_factory=lambda: deepcopy(DEFAULT_PROFILES))
 
     def validate(self) -> AppSettings:
         if type(self.camera_index) is not int or not 0 <= self.camera_index <= 32:
             raise ValueError("摄像头编号必须是 0 至 32 的整数")
-        for name in ("mirror", "show_skeleton", "calibrated", "audio_feedback", "advanced_gestures"):
+        for name in ("mirror", "show_skeleton", "calibrated", "audio_feedback",
+                     "advanced_gestures", "fast_tap", "combo_enabled"):
             if type(getattr(self, name)) is not bool:
                 raise ValueError(f"{name} 必须为布尔值")
         if type(self.gesture_rules_version) is not int or self.gesture_rules_version != 2:
@@ -57,6 +62,7 @@ class AppSettings:
             "drag_hold": (.1, 5.), "double_click_interval": (.1, 1.),
             "click_snap": (.002, .25),
             "scroll_hold": (.1, 5.), "scroll_sensitivity": (.1, 100.),
+            "combo_hold": (.10, .60), "combo_distance": (.06, .40),
         }
         for name, (minimum, maximum) in bounds.items():
             value = getattr(self, name)
