@@ -62,19 +62,22 @@ def main(argv=None):
             logging.exception("capture_process_smoke=failed")
             return 3
     if args.check_model:
+        backend = "tasks"
         try:
             import numpy as np
 
             from .tracking import HandTracker
 
-            tracker = HandTracker()
-            try:
-                tracker.process(np.zeros((480, 640, 3), dtype=np.uint8), 1.0)
-            finally:
-                tracker.close()
-            logging.info("tasks_model_smoke=passed")
+            blank = np.zeros((480, 640, 3), dtype=np.uint8)
+            for backend in ("tasks", "lite", "fast"):
+                tracker = HandTracker(backend)
+                try:
+                    tracker.process(blank, 1.0)
+                finally:
+                    tracker.close()
+                logging.info("%s_model_smoke=passed threads=%d", backend, tracker.inference_threads)
         except Exception:
-            logging.exception("tasks_model_smoke=failed")
+            logging.exception("%s_model_smoke=failed", backend)
             return 2
     # Qt's Windows plugin sets per-monitor V2 once. Calling the process DPI
     # APIs before this point locks the context and makes Qt report access denied.

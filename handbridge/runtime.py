@@ -41,7 +41,7 @@ class _HandGestures:
         self.combos = (CombinationRecognizer(config.combo_hold, config.combo_distance)
                        if config.combo_enabled else None)
 
-    def process(self, hands: HandFrame, profile="default"):
+    def process(self, hands: HandFrame, profile="default", *, frame_age=None):
         if self.combos and self.profile != profile:
             self.combos.reset()
             self.profile = profile
@@ -56,7 +56,7 @@ class _HandGestures:
             releases = self.primary.process(HandSample(sample.timestamp, ())).events
             self.primary = GestureRecognizer(self.config)
         self.side = side
-        result = self.primary.process(sample)
+        result = self.primary.process(sample, frame_age=frame_age)
         if releases:
             result = replace(result, events=releases + result.events)
 
@@ -230,9 +230,8 @@ class GestureRuntime(QObject):
         candidate = copy.deepcopy(settings)
         candidate.validate()
         with self._gate:
-            device_change = (candidate.camera_index, candidate.tracker_backend) != (
-                self.settings.camera_index, self.settings.tracker_backend
-            )
+            device_change = any(getattr(candidate, key) != getattr(self.settings, key)
+                                for key in ("camera_index", "tracker_backend", "prefer_directshow"))
             self._control = False
             self._revision += 1
             self._release()
@@ -350,7 +349,8 @@ class GestureRuntime(QObject):
 
             settings, revision, config = self._configuration()
             recognizer = _HandGestures(config, settings.profiles)
-            cap = (self._capture_factory or ProcessCamera)(settings.camera_index)
+            cap = (self._capture_factory(settings.camera_index) if self._capture_factory else
+                   ProcessCamera(settings.camera_index, prefer_directshow=settings.prefer_directshow))
             if not cap.isOpened():
                 raise RuntimeError("无法打开摄像头，请检查设备索引、占用情况和系统权限。")
             tracker = (self._tracker_factory or HandTracker)(
@@ -422,11 +422,15 @@ class GestureRuntime(QObject):
                     title = self._window_provider()
                     last_profile_check = now
                 profile = self._resolver.resolve(settings, title)
-                result, hand_metrics = recognizer.process(hands, profile)
+                result, hand_metrics = recognizer.process(
+                    hands, profile, frame_age=time.perf_counter() - timestamp
+                )
+                if getattr(tracker, "paced_search", False):
+                    tracker.pointer_active = result.gesture == "move"
                 if result.pinch_ratio is not None:
                     self.recent_ratios.append(result.pinch_ratio)
-                now = time.perf_counter()
                 self._dispatch(session, revision, result, profile, timestamp)
+                now = time.perf_counter()
                 if render and settings.show_skeleton:
                     draw_hands(frame, hands, settings.movement_rect)
                 processed.append(now)

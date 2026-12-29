@@ -22,7 +22,7 @@ from collections import deque
 from dataclasses import dataclass
 from math import acos, degrees, hypot, isfinite
 
-from .filtering import OneEuro2D
+from .filtering import AdaptivePointer, LivePointer, OneEuro2D
 from .models import GestureEvent, HandSample, Landmark, RecognitionResult
 
 # Internal tuning, in seconds and palm-normalized distance (not frame counts).
@@ -85,12 +85,15 @@ class GestureConfig:
     combo_enabled: bool = True
     combo_hold: float = .20
     combo_distance: float = .12
+    adaptive_pointer: bool = True
 
     def __post_init__(self) -> None:
         if type(self.advanced_gestures) is not bool:
             raise ValueError("advanced_gestures 必须为布尔值")
         if type(self.fast_tap) is not bool:
             raise ValueError("fast_tap 必须为布尔值")
+        if type(self.adaptive_pointer) is not bool:
+            raise ValueError("adaptive_pointer 必须为布尔值")
         if type(self.combo_enabled) is not bool:
             raise ValueError("combo_enabled 必须为布尔值")
         left, top, right, bottom = self.movement_rect
@@ -209,7 +212,12 @@ class GestureRecognizer:
         self._pointer_at: float | None = None
         self._ambiguous_since: float | None = None
         self._recovery_until = float("-inf")
-        self._filter = OneEuro2D(*filter_tuning(self.config.smoothing))
+        self._adaptive = self.config.adaptive_pointer and self.config.smoothing < 1
+        self._filter = (AdaptivePointer(self.config.smoothing) if self._adaptive
+                        else OneEuro2D(*filter_tuning(self.config.smoothing)))
+        self._tip_offset: tuple[float, float] | None = None
+        self._finger_shape: tuple[float, float] | None = None
+        self._live_pointer = LivePointer(self.config.smoothing)
         self._scroll_kind = ""
         self._scroll_since = 0.0
         self._scroll_y: float | None = None
@@ -244,13 +252,14 @@ class GestureRecognizer:
     def _cursor(self, x: float, y: float, dt: float) -> tuple[float, float]:
         return self._filter_cursor(self._map(x, y), dt)
 
-    def _filter_cursor(self, raw: tuple[float, float], dt: float) -> tuple[float, float]:
-        raw = tuple(max(0.0, min(1.0, value)) for value in raw)
-        if self._smoothed is None or self.config.smoothing >= 1:
-            self._smoothed = raw
+    def _filter_cursor(self, target: tuple[float, float], dt: float,
+                       raw: tuple[float, float] | None = None) -> tuple[float, float]:
+        target = tuple(max(0.0, min(1.0, value)) for value in target)
+        if self.config.smoothing >= 1 or (self._smoothed is None and not self._adaptive):
+            self._smoothed = target
             self._filter.reset()
         else:
-            self._smoothed = self._filter(*raw, dt)
+            self._smoothed = self._filter(*target, dt, raw=raw)
         return (max(0.0, min(1.0, self._smoothed[0])),
                 max(0.0, min(1.0, self._smoothed[1])))
 
@@ -260,22 +269,63 @@ class GestureRecognizer:
         self._smoothed = position
 
     def _resume_pointer(self, position: tuple[float, float]) -> None:
+        self._live_pointer.reset()
+        self._tip_offset = None
+        self._finger_shape = None
         self._resume_anchor = position
         self._resume_since = None
         self._seed_cursor(position)
 
-    def _pointer_cursor(self, x: float, y: float, timestamp: float,
-                        dt: float) -> tuple[float, float]:
+    def _stable_tip(self, points: tuple[Landmark, ...], scale: float,
+                    dt: float) -> tuple[float, float]:
+        """Keep coherent translation immediate, smooth small joint disagreements."""
+        pip, dip, tip = points[6:9]
+        offset = (tip.x - dip.x, tip.y - dip.y)
+        previous = self._tip_offset
+        self._tip_offset = offset
+        if previous is not None and dt <= AMBIGUITY_GRACE:
+            if hypot(offset[0] - previous[0], offset[1] - previous[1]) > .10 * scale:
+                # Isolated tip jump. Use the distal joint for just one frame.
+                self._tip_offset = self._finger_shape = None
+                return dip.x + previous[0], dip.y + previous[1]
+
+        # Use the two neighboring joints as a local reference, so the
+        # smoothing applies only to changes in finger shape, not translation.
+        ref = (.65 * dip.x + .35 * pip.x, .65 * dip.y + .35 * pip.y)
+        shape = (tip.x - ref[0], tip.y - ref[1])
+        old = self._finger_shape
+        self._finger_shape = shape
+        if old is None or dt > AMBIGUITY_GRACE:
+            return tip.x, tip.y
+        dx, dy = shape[0] - old[0], shape[1] - old[1]
+        change = hypot(dx, dy) / (.12 * scale)
+        # Let genuine flexion/rotation through, including fast direction changes.
+        keep = (1 - self.config.smoothing) * max(0., 1 - change) * .08 / (.08 + dt)
+        self._finger_shape = (shape[0] - keep * dx, shape[1] - keep * dy)
+        return tip.x - keep * dx, tip.y - keep * dy
+
+    def _pointer_cursor(self, points: tuple[Landmark, ...], scale: float,
+                        timestamp: float, dt: float, frame_age: float | None) -> tuple[float, float]:
+        x, y = points[8].x, points[8].y
         raw = self._map(x, y)
+        target = raw
+        if self._adaptive:
+            if self._tip_offset is not None and self._last_move is not None:
+                dt = timestamp - self._last_move[0]
+            target = self._map(*self._stable_tip(points, scale, dt))
         if self._resume_anchor is not None:
             if self._resume_since is None:
                 self._resume_since = timestamp
-                self._resume_offset = tuple(a - b for a, b in zip(self._resume_anchor, raw))
+                self._resume_offset = tuple(a - b for a, b in zip(self._resume_anchor, target))
             remaining = max(0.0, 1 - (timestamp - self._resume_since) / POINTER_RESUME)
-            raw = tuple(v + offset * remaining for v, offset in zip(raw, self._resume_offset))
+            target = tuple(v + offset * remaining for v, offset in zip(target, self._resume_offset))
             if remaining == 0:
                 self._resume_anchor = None
-        return self._filter_cursor(raw, dt)
+            return self._filter_cursor(target, dt)
+        filtered = self._filter_cursor(target, dt, raw)
+        if self._adaptive and frame_age is not None:
+            return self._live_pointer.update(target, filtered, dt, frame_age)
+        return filtered
 
     def _recent_cursor(self, timestamp: float,
                        points: tuple[Landmark, ...]) -> tuple[float, float]:
@@ -455,7 +505,7 @@ class GestureRecognizer:
         self._trajectory.append((timestamp, palm.x, palm.y))
         return [GestureEvent(name, timestamp, {"dx": dx, "dy": dy})]
 
-    def process(self, sample: HandSample) -> RecognitionResult:
+    def process(self, sample: HandSample, *, frame_age: float | None = None) -> RecognitionResult:
         timestamp = sample.timestamp
         points = sample.landmarks
         valid = (isfinite(timestamp) and len(points) == 21
@@ -472,6 +522,8 @@ class GestureRecognizer:
                 # Treat this sample as the start of a new tracking sequence.
                 self._last_timestamp = None
         dt = timestamp - self._last_timestamp if self._last_timestamp is not None else 1 / 30
+        if frame_age is None or self._last_move is None or self._last_move[0] != self._last_timestamp:
+            self._live_pointer.reset()
         self._last_timestamp = timestamp
         posture, scale, pinch_allowed = _geometry(points)
         if posture == "none":
@@ -741,7 +793,7 @@ class GestureRecognizer:
             return RecognitionResult(events, gesture, progress, posture, cursor, pinch_ratio)
 
         if posture == "pointer" and pinch_open:
-            cursor = self._pointer_cursor(points[8].x, points[8].y, timestamp, dt)
+            cursor = self._pointer_cursor(points, scale, timestamp, dt, frame_age)
             self._last_move = (timestamp, cursor)
             self._pointer_at = timestamp
             events.append(GestureEvent("move", timestamp, dict(zip(("x", "y"), cursor))))
@@ -750,7 +802,12 @@ class GestureRecognizer:
         if posture not in {"pointer", "neutral"}:
             self._pointer_at = None
         cursor = self._last_move[1] if self._last_move is not None else None
-        if cursor is not None:
+        # Briefly uncertain poses emit no input. Retain filter history so
+        # returning to a pointer doesn't restart the click/scroll blend.
+        brief_noise = (self._adaptive and posture == "neutral" and pinch_open
+                       and self._pointer_at is not None
+                       and timestamp - self._pointer_at <= TRANSITION_POSE_GRACE)
+        if cursor is not None and not brief_noise:
             self._resume_pointer(cursor)
         gesture = "transition_wait" if self._anchor_posture and posture == "neutral" else posture
         return RecognitionResult(events, events[-1].name if events else gesture,

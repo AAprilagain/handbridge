@@ -4,7 +4,7 @@ import random
 
 import pytest
 
-from handbridge.filtering import OneEuro, OneEuro2D
+from handbridge.filtering import AdaptivePointer, OneEuro, OneEuro2D
 
 
 def test_initial_sample_passes_through_and_reset_forgets_history():
@@ -74,3 +74,38 @@ def test_non_finite_input_is_ignored():
 def test_invalid_tuning_is_rejected(kwargs):
     with pytest.raises(ValueError):
         OneEuro(**kwargs)
+
+
+def test_adaptive_axes_are_independent_and_never_predict_past_the_sample():
+    moving = AdaptivePointer(.35)
+    still = AdaptivePointer(.35)
+    last = .3
+    for i in range(120):
+        x = .3 + .02 * min(i, max(0, 40 - i))
+        y = .5 + (-1)**i * .004
+        dt = (1/60, 1/30, 1/20)[i % 3]
+        cx, cy = moving(x, y, dt)
+        assert min(last, x) <= cx <= max(last, x)
+        assert cy == still(.3, y, dt)[1]
+        last = cx
+    assert last == pytest.approx(.3)
+    assert moving(.8, .5, 0) == (cx, cy)
+    assert moving(float("nan"), float("inf"), .1) == (cx, cy)
+    moving.reset()
+    assert moving(.8, .2, .02) == (.8, .2)
+
+
+@pytest.mark.parametrize("fps", [8, 15, 20, 30, 60])
+def test_adaptive_filter_improves_pointer_trajectory_and_stationary_noise(fps):
+    from scripts.benchmark_pointer import measure
+
+    classic, adaptive = measure(fps, False), measure(fps, True)
+    assert adaptive["stationary_std_px_1920"] < classic["stationary_std_px_1920"]
+    assert adaptive["tip_only_std_px_1920"] < classic["tip_only_std_px_1920"]
+    assert adaptive["noisy_medium_rmse_px_1920"] < classic["noisy_medium_rmse_px_1920"]
+    # On very slow noisy motion, limit the precision cost of stabilizing rest.
+    assert adaptive["noisy_fine_rmse_px_1920"] < classic["noisy_fine_rmse_px_1920"] + .5
+    for key in ("fine_lag_ms", "medium_lag_ms", "fast_lag_ms", "reversal_error_px_1920"):
+        assert adaptive[key] < classic[key]
+    assert adaptive["stop_error_after_one_frame_px_1920"] < 1
+    assert adaptive["unexpected_frames"] == adaptive["overshoot_px_1920"] == 0

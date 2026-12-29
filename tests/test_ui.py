@@ -116,14 +116,23 @@ def test_advanced_gestures_are_explicitly_enabled_and_saved(window):
 
 def test_response_defaults_and_custom_confirmation_settings_are_saved(window):
     assert window.setting_fast_tap.isChecked()
+    assert window.setting_tracker.currentData() == "tasks"
+    assert window.setting_adaptive_pointer.isChecked()
+    assert window.setting_directshow.isChecked()
     assert window.spin_fields["scroll_hold"].value() == .15
     assert window.spin_fields["drag_hold"].value() == .50
     window.setting_fast_tap.setChecked(False)
+    window.setting_tracker.setCurrentIndex(window.setting_tracker.findData("fast"))
+    window.setting_adaptive_pointer.setChecked(False)
+    window.setting_directshow.setChecked(False)
     window.spin_fields["scroll_hold"].setValue(.20)
     window.spin_fields["drag_hold"].setValue(.65)
     assert window._save()
     saved = window.store.load()
     assert not saved.fast_tap and not window.runtime.applied.fast_tap
+    assert not saved.adaptive_pointer and not window.runtime.applied.adaptive_pointer
+    assert not saved.prefer_directshow and not window.runtime.applied.prefer_directshow
+    assert saved.tracker_backend == window.runtime.applied.tracker_backend == "fast"
     assert (saved.scroll_hold, saved.drag_hold) == (.20, .65)
 
 

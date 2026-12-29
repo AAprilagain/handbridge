@@ -3,11 +3,43 @@
 import multiprocessing
 import queue
 import time
+from unittest.mock import Mock
 
 import numpy as np
 import pytest
 
-from handbridge.capture import ProcessCamera, _FrameMailbox
+from handbridge.capture import ProcessCamera, _FrameMailbox, _open_camera
+
+
+@pytest.mark.parametrize("status", ["ok", "closed", "no_frame", "exception"])
+def test_windows_camera_requires_a_valid_first_frame_or_falls_back(monkeypatch, status):
+    monkeypatch.setattr("handbridge.capture.sys.platform", "win32")
+    driver, default, cv2 = Mock(), Mock(), Mock()
+    cv2.VideoCapture.side_effect = [driver, default]
+    cv2.error = RuntimeError
+    driver.isOpened.return_value = status != "closed"
+    frame = np.zeros((2, 3, 3), dtype=np.uint8)
+    driver.read.return_value = (status == "ok", frame)
+    if status == "exception":
+        driver.read.side_effect = RuntimeError("driver error")
+    selected, first = _open_camera(cv2, 2, True)
+    assert cv2.VideoCapture.call_args_list[0].args == (2, cv2.CAP_DSHOW)
+    if status == "ok":
+        assert selected is driver and first[1] is frame
+        driver.release.assert_not_called()
+    else:
+        assert selected is default and first is None
+        driver.release.assert_called_once()
+        cv2.VideoCapture.assert_called_with(2)
+
+
+@pytest.mark.parametrize("platform, preferred", [("linux", True), ("win32", False)])
+def test_default_camera_on_other_platforms_or_opt_out(monkeypatch, platform, preferred):
+    monkeypatch.setattr("handbridge.capture.sys.platform", platform)
+    cv2 = Mock()
+    cap, first = _open_camera(cv2, 1, preferred)
+    cv2.VideoCapture.assert_called_once_with(1)
+    assert first is None and cap is cv2.VideoCapture.return_value
 
 
 def cooperative_camera(index, frames, ready, stopped):

@@ -21,6 +21,7 @@ def test_settings_roundtrip_and_independent_defaults(tmp_path):
 @pytest.mark.parametrize("change", [
     {"mirror": "true"}, {"fast_tap": 1}, {"camera_index": True}, {"camera_index": -1},
     {"smoothing": float("nan")}, {"pinch_close": .5, "pinch_open": .4},
+    {"adaptive_pointer": 1}, {"tracker_backend": "unknown"}, {"prefer_directshow": "yes"},
     {"movement_rect": [0., .2, .01, .5]}, {"profile_mode": "manual"},
     {"dominant_hand": ["Left"]}, {"locked_profile": "missing"},
     {"profiles": {"default": {"swipe_left": "mouse_move"}}},
