@@ -3,6 +3,7 @@
 from copy import deepcopy
 from datetime import datetime
 from pathlib import Path
+from sys import platform
 
 from PySide6.QtCore import QEvent, Qt, QTimer, Signal
 from PySide6.QtGui import QCloseEvent, QImage, QPixmap
@@ -243,6 +244,8 @@ class MainWindow(QMainWindow):
         self.hand_metric = label("手部：等待画面", "muted")
         self.fps_metric = label("处理帧率  —", "muted")
         self.latency_metric = label("处理延迟  —", "muted")
+        self.latency_metric.setToolTip(
+            "实时模式从摄像头交帧计到识别和已启用的输入操作完成，不含曝光、驱动内部等待及屏幕刷新。")
         row.addWidget(self.hand_metric)
         row.addSpacing(24)
         row.addWidget(self.fps_metric)
@@ -461,7 +464,7 @@ class MainWindow(QMainWindow):
         return page
 
     def _settings_page(self):
-        page, layout = self._page("设置与校准", "按你的使用习惯调整识别体验。修改后保存生效，摄像头更换需要重新连接。")
+        page, layout = self._page("设置与校准", "修改后请保存并应用。更换摄像头或手部追踪模型后，请重新启动预览。")
         scroll = QScrollArea()
         scroll.setWidgetResizable(True)
         container = QWidget()
@@ -475,6 +478,19 @@ class MainWindow(QMainWindow):
         for index in range(6):
             self.setting_camera.addItem(f"摄像头 {index + 1}", index)
         self.setting_camera.currentIndexChanged.connect(self._settings_changed)
+        self.setting_directshow = QCheckBox("优先使用 DirectShow 取帧")
+        self.setting_directshow.setToolTip("若画面异常或摄像头顺序改变，可关闭此项并重新启动预览。")
+        self.setting_directshow.toggled.connect(self._settings_changed)
+        self.setting_tracker = QComboBox()
+        self.setting_tracker.addItem("标准双手（Tasks）", "tasks")
+        self.setting_tracker.addItem("跟手优先（双手）", "fast")
+        self.setting_tracker.addItem("轻量双手（更快）", "lite")
+        self.setting_tracker.addItem("兼容双手（Hands）", "legacy")
+        self.setting_tracker.setToolTip(
+            "标准双手在单手移动指针时减少全图搜索，跟手优先使用轻量模型。\n"
+            "这两种模式逐帧追踪操作手，新入镜的第二只手可能晚一两帧检出。\n"
+            "常用双手组合时可选轻量双手。若发生漏检，请切回标准双手。切换后需重新启动预览。")
+        self.setting_tracker.currentIndexChanged.connect(self._settings_changed)
         self.setting_mirror = QCheckBox("启用镜像预览")
         self.setting_skeleton = QCheckBox("显示手部骨架")
         self.setting_audio = QCheckBox("单击时播放提示音")
@@ -491,6 +507,9 @@ class MainWindow(QMainWindow):
             self.hand_combo.addItem(text, value)
         self.hand_combo.currentIndexChanged.connect(self._settings_changed)
         form.addRow("视频来源", self.setting_camera)
+        if platform == "win32":
+            form.addRow("采集方式", self.setting_directshow)
+        form.addRow("手部追踪", self.setting_tracker)
         form.addRow("镜像", self.setting_mirror)
         form.addRow("叠加显示", self.setting_skeleton)
         form.addRow("声音反馈", self.setting_audio)
@@ -506,6 +525,10 @@ class MainWindow(QMainWindow):
         frame, inner = card("移动与手势灵敏度")
         form = QFormLayout()
         form.setSpacing(12)
+        self.setting_adaptive_pointer = QCheckBox("移动时快速跟随，停手时抑制抖动")
+        self.setting_adaptive_pointer.setToolTip("关闭后使用原版 One Euro 滤波。移动响应设为 1.00 时关闭指针滤波。")
+        self.setting_adaptive_pointer.toggled.connect(self._settings_changed)
+        form.addRow("自适应指针", self.setting_adaptive_pointer)
         self.spin_fields = {}
         field_specs = (
             ("smoothing", "移动响应", 0.05, 1.0, 0.05, ""),
@@ -526,6 +549,8 @@ class MainWindow(QMainWindow):
             if step < .01:
                 spin.setDecimals(3)
             spin.setSuffix(suffix)
+            if key == "smoothing":
+                spin.setToolTip("数值越大跟随越快，越小越稳。1.00 直接使用原始坐标，不抑制抖动。")
             if key == "combo_distance":
                 spin.setToolTip("按画面比例计算，0.12 表示水平移动时两掌间距改变画面宽度的 12%。数值越小越灵敏。")
             spin.valueChanged.connect(self._settings_changed)
@@ -855,6 +880,9 @@ class MainWindow(QMainWindow):
         values = self.draft
         self.camera_combo.setCurrentIndex(max(0, self.camera_combo.findData(values.camera_index)))
         self.setting_camera.setCurrentIndex(max(0, self.setting_camera.findData(values.camera_index)))
+        self.setting_directshow.setChecked(values.prefer_directshow)
+        self.setting_tracker.setCurrentIndex(self.setting_tracker.findData(values.tracker_backend))
+        self.setting_adaptive_pointer.setChecked(values.adaptive_pointer)
         self.mirror_check.setChecked(values.mirror)
         self.skeleton_check.setChecked(values.show_skeleton)
         self.setting_mirror.setChecked(values.mirror)
@@ -987,6 +1015,9 @@ class MainWindow(QMainWindow):
         if self._loading:
             return
         self.draft.camera_index = self.setting_camera.currentData()
+        self.draft.prefer_directshow = self.setting_directshow.isChecked()
+        self.draft.tracker_backend = self.setting_tracker.currentData()
+        self.draft.adaptive_pointer = self.setting_adaptive_pointer.isChecked()
         self.draft.mirror = self.setting_mirror.isChecked()
         self.draft.show_skeleton = self.setting_skeleton.isChecked()
         self.draft.audio_feedback = self.setting_audio.isChecked()

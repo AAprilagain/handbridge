@@ -81,13 +81,15 @@ class Script:
         self.pending = deque()
         self.lock = threading.Lock()
         self.consumed = 0
+        self.frame_age = None
 
     def queue(self, *names):
         with self.lock:
             self.pending.extend(names)
 
-    def process(self, sample):
+    def process(self, sample, *, frame_age=None):
         with self.lock:
+            self.frame_age = frame_age
             if not self.pending:
                 return RecognitionResult([])
             name = self.pending.popleft()
@@ -221,6 +223,7 @@ def test_preview_publishes_recognition_without_sending_input(make_runtime):
     harness.start()
     harness.script.queue("drag_start", "click", "swipe_left", "drag_end")
     spin_until(lambda: sum(len(result.events) for result in results) >= 4)
+    assert harness.script.frame_age >= 0
     assert not harness.backend.events
     assert not harness.executor.held_buttons
 
@@ -669,6 +672,7 @@ def test_replay_never_enables_desktop_control(make_runtime, tmp_path):
     assert not harness.runtime._control
     assert harness.runtime.state == "preview"
     spin_until(lambda: bool(finished))
+    assert harness.script.frame_age is None
     assert harness.runtime.state == "stopped"
     assert not harness.backend.events
     assert not harness.captures

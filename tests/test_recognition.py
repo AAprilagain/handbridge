@@ -333,8 +333,32 @@ def test_default_cursor_tracks_a_sweep_quickly_and_filters_stationary_noise(fps)
     assert pstdev(output[10:]) < .65 * pstdev(noise[10:])
 
 
+def test_isolated_tip_jump_is_rejected_but_sustained_change_and_raw_mode_pass():
+    original = hand(0)
+    points = list(original.landmarks)
+    points[8] = replace(points[8], x=points[8].x + .024)
+    jumped = replace(original, timestamp=.033, landmarks=tuple(points))
+    recognizer = GestureRecognizer()
+    start = recognizer.process(original).cursor
+    assert recognizer.process(jumped).cursor == pytest.approx(start)
+    assert recognizer.process(replace(jumped, timestamp=.066)).cursor[0] > start[0] + .02
+    raw = GestureRecognizer(GestureConfig(smoothing=1))
+    raw.process(original)
+    assert raw.process(jumped).cursor[0] == pytest.approx(start[0] + .04)
+
+
+def test_one_uncertain_frame_does_not_freeze_the_returning_pointer():
+    recognizer = GestureRecognizer()
+    start = recognizer.process(hand(0)).cursor
+    uncertain = recognizer.process(hand(.035, "neutral", x=.55))
+    assert not uncertain.events and uncertain.cursor == start
+    resumed = recognizer.process(hand(.07, x=.56))
+    assert names(resumed) == ["move"]
+    assert resumed.cursor[0] > start[0] + .08
+
+
 @pytest.mark.parametrize("config", [
-    {"smoothing": 0}, {"smoothing": 1.5}, {"pinch_close": 0.5},
+    {"adaptive_pointer": 1}, {"smoothing": 0}, {"smoothing": 1.5}, {"pinch_close": 0.5},
     {"movement_rect": (0.8, 0.1, 0.2, 0.9)}, {"drag_hold": -1},
     {"swipe_window": float("nan")}, {"fast_tap": "true"},
 ])

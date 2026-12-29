@@ -2,6 +2,7 @@
 
 import multiprocessing
 import queue
+import sys
 import time
 
 
@@ -65,17 +66,37 @@ def _probe_camera(index, frames, ready, stopped):
     stopped.wait(5)
 
 
-def _camera_process(index, frames, ready, stopped):
+def _open_camera(cv2, index, prefer_directshow):
+    """Verify a frame before committing to a Windows capture backend."""
+    if sys.platform == "win32" and prefer_directshow:
+        candidate = None
+        try:
+            candidate = cv2.VideoCapture(index, cv2.CAP_DSHOW)
+            if candidate.isOpened():
+                ok, frame = candidate.read()
+                if ok and frame is not None:
+                    return candidate, (time.perf_counter(), frame)
+        except cv2.error:
+            pass
+        if candidate is not None:
+            candidate.release()
+    return cv2.VideoCapture(index), None
+
+
+def _camera_process(index, frames, ready, stopped, *, prefer_directshow=True):
     cap = None
     try:
         import cv2
 
-        cap = cv2.VideoCapture(index)
+        cap, initial = _open_camera(cv2, index, prefer_directshow)
         opened = cap.isOpened()
         ready.send(opened)
         ready.close()
         if not opened:
             return
+        if initial is not None:
+            frames.put(initial)
+            initial = None
         failures = 0
         while not stopped.is_set():
             success, frame = cap.read()
@@ -106,7 +127,7 @@ def _camera_process(index, frames, ready, stopped):
 class ProcessCamera:
     """The small VideoCapture-compatible surface used by the session's reader."""
 
-    def __init__(self, index, *, _target=None, open_timeout=5.0):
+    def __init__(self, index, *, prefer_directshow=True, _target=None, open_timeout=5.0):
         context = multiprocessing.get_context("spawn")
         self._frames = _FrameMailbox(context)
         self._stop = context.Event()
@@ -114,6 +135,7 @@ class ProcessCamera:
         self._process = context.Process(
             target=_target or _camera_process,
             args=(index, self._frames, sending, self._stop), daemon=True,
+            kwargs={} if _target else {"prefer_directshow": prefer_directshow},
         )
         self._opened = False
         self.timestamp = None
