@@ -48,3 +48,7 @@ class RecognitionResult:
     # users can see "why it did not click" instead of guessing.
     pinch_ratio: float | None = None
     combo_hint: str = ""
+    # Several configured sequences may share their first steps.
+    custom_progress: dict[str, float] | None = None
+    # Includes preparation frames. Only a discrete event starts an animation.
+    effect: str = ""

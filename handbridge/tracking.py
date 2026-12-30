@@ -8,6 +8,7 @@ from pathlib import Path
 from .models import HandFrame, HandSample, Landmark
 
 MODEL_PATH = Path(__file__).parent / "assets" / "hand_landmarker.task"
+HANDOVER_GRACE = .08
 HAND_CONNECTIONS = (
     (0, 1), (1, 2), (2, 3), (3, 4), (0, 5), (5, 6), (6, 7), (7, 8),
     (5, 9), (9, 10), (10, 11), (11, 12), (9, 13), (13, 14), (14, 15),
@@ -128,6 +129,7 @@ class HandTracker:
         self.dominant_hand = dominant_hand
         self.mirrored = mirrored
         self._active_side = None
+        self._active_seen_at = float("-inf")
         self._last_ms = -1
         self._last_search = float("-inf")
         self._skipped = 0
@@ -177,12 +179,17 @@ class HandTracker:
         # Detector order changes from frame to frame. Keep the current hand
         # while visible, and never share a drag between ambiguous detections.
         sides = [hand.handedness for hand in hands]
-        if len(sides) > 2 or (len(sides) == 2 and sides[0] == sides[1]):
+        if len(sides) > 2 or (len(sides) == 2 and set(sides) != {"Left", "Right"}):
             # Do not guess by screen position when the hands cross. Retain
             # both skeletons and the last preference until labels recover.
             uncertain = tuple(replace(hand, handedness="Unknown") for hand in hands[:2])
             return HandFrame(HandSample(timestamp, ()), uncertain)
         if self.dominant_hand == "Any":
+            # A single missed detection should not transfer pointer ownership
+            # to the other hand. Return an empty primary to release a drag now.
+            if (self._active_side and self._active_side not in sides
+                    and 0 <= timestamp - self._active_seen_at < HANDOVER_GRACE - 1e-9):
+                return HandFrame(HandSample(timestamp, ()), tuple(hands))
             preferred = (self._active_side, "Right", "Left")
         else:
             preferred = (self.dominant_hand,)
@@ -190,6 +197,7 @@ class HandTracker:
             if side in sides:
                 selected = hands[sides.index(side)]
                 self._active_side = side
+                self._active_seen_at = timestamp
                 return HandFrame(selected, tuple(h for h in hands if h is not selected))
         self._active_side = None
         return HandFrame(HandSample(timestamp, ()), tuple(hands))

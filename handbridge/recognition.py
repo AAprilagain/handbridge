@@ -86,6 +86,7 @@ class GestureConfig:
     combo_hold: float = .20
     combo_distance: float = .12
     adaptive_pointer: bool = True
+    show_seal_effects: bool = True
 
     def __post_init__(self) -> None:
         if type(self.advanced_gestures) is not bool:
@@ -96,6 +97,8 @@ class GestureConfig:
             raise ValueError("adaptive_pointer 必须为布尔值")
         if type(self.combo_enabled) is not bool:
             raise ValueError("combo_enabled 必须为布尔值")
+        if type(self.show_seal_effects) is not bool:
+            raise ValueError("show_seal_effects 必须为布尔值")
         left, top, right, bottom = self.movement_rect
         if not (0 <= left < right <= 1 and 0 <= top < bottom <= 1):
             raise ValueError("活动区域必须位于 0..1 内，且宽度和高度大于零")
@@ -186,6 +189,11 @@ class GestureRecognizer:
         self.config = config or GestureConfig()
         self.reset()
 
+    @property
+    def interacting(self) -> bool:
+        """A closed pinch or confirmed scroll has already claimed this hand."""
+        return self._pinch_since is not None or self._scroll_y is not None
+
     def reset(self) -> None:
         self._last_timestamp: float | None = None
         self._pinch_since: float | None = None
@@ -238,7 +246,7 @@ class GestureRecognizer:
         self._transition_pointer_since: float | None = None
 
     def _lost(self, timestamp: float) -> RecognitionResult:
-        events = [GestureEvent("drag_end", timestamp)] if self._dragging else []
+        events = [GestureEvent("drag_end", timestamp, {"cancelled": True})] if self._dragging else []
         self.reset()
         self._last_timestamp = timestamp if isfinite(timestamp) else None
         return RecognitionResult(events, "drag_end" if events else "none")
@@ -369,7 +377,7 @@ class GestureRecognizer:
 
     def _cancel_interaction(self, timestamp: float) -> list[GestureEvent]:
         cursor = self._pinch_cursor or self._prepare_cursor
-        events = ([GestureEvent("drag_end", timestamp, dict(zip(("x", "y"), cursor)))]
+        events = ([GestureEvent("drag_end", timestamp, {"x": cursor[0], "y": cursor[1], "cancelled": True})]
                   if self._dragging else [])
         self._end_pinch(timestamp, cursor)
         self._pointer_at = None

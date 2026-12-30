@@ -18,6 +18,7 @@ from handbridge.ui import MainWindow
 
 class FakeRuntime(QObject):
     frame_ready = Signal(object)
+    mini_frame_ready = Signal(object)
     status_changed = Signal(str)
     result_ready = Signal(object)
     metrics_changed = Signal(dict)
@@ -150,7 +151,9 @@ def test_dashboard_distinguishes_control_hand_and_resets_missing_side(window):
 
 def test_dual_mapping_edits_are_drafts_and_zoom_preserves_custom_action(window):
     window.mapping_tabs.button(1).click()
-    assert window.mapping_table.rowCount() == 6
+    assert window.mapping_table.rowCount() == 7
+    assert "双手比心" in window.mapping_table.item(6, 0).text()
+    assert window.settings.profiles["default"]["combo_heart"] == "do_nothing"
     assert window.setting_combo.isChecked()
     spread = window.mapping_table.cellWidget(2, 1)
     spread.setCurrentIndex(spread.findData("press_space"))
@@ -316,6 +319,272 @@ def window(application, tmp_path):
     application.processEvents()
 
 
+def test_hidden_gestures_have_no_lessons_and_existing_shortcuts_stay_editable(window):
+    from handbridge.lessons import LESSONS
+    from handbridge.seals import SEAL_LABELS
+
+    window.show()
+    assert [b.text() for b in window.nav_buttons] == [
+        "控制台", "手势映射", "练习场", "常规与校准", "指针与手势"]
+    window._navigate(2)
+    lesson = window.dual_practice
+    assert lesson.selection.count() == len(LESSONS) == 5
+    assert all(s.gesture not in SEAL_LABELS for _, steps in LESSONS for s in steps)
+    for _ in LESSONS:
+        lesson.next_button.click()
+    assert lesson.selection.currentIndex() == 0
+    window._navigate(1)
+    window.draft.profiles["default"]["combo_tiger"] = "hotkey:ctrl+s"
+    window.mapping_tabs.button(1).click()
+    assert window.mapping_table.rowCount() == 8
+    assert window.mapping_table.cellWidget(7, 1).currentData() == "hotkey:ctrl+s"
+    assert window.more_gestures.isVisible()
+    window.more_gestures.click()
+    assert window.mapping_table.rowCount() == 20
+    window.more_gestures.click()
+    assert window.mapping_table.rowCount() == 8
+
+
+def test_camera_surprise_switch_preserves_hotkeys_and_heart(window):
+    window.show()
+    window.runtime.set_state("preview")
+    window._navigate(3)
+    assert window.setting_seal_effects.isVisible()
+    window.setting_seal_effects.click()
+    assert window.settings.show_seal_effects and not window.draft.show_seal_effects
+    window.settings_revert.click()
+    assert window.setting_seal_effects.isChecked() and not window._dirty
+    window.setting_seal_effects.click()
+    window.draft.profiles["default"]["combo_tiger"] = "hotkey:ctrl+s"
+    window.settings_save.click()
+    saved = window.store.load()
+    assert not saved.show_seal_effects and saved.combo_enabled
+    assert saved.profiles["default"]["combo_tiger"] == "hotkey:ctrl+s"
+    window._navigate(0)
+    window.monitor_button.click()
+    seal = RecognitionResult([GestureEvent("combo_tiger", 0.)], "combo_tiger")
+    window._on_result(seal)
+    assert "CTRL+S" in window.action_label.text()
+    window._on_result(RecognitionResult([GestureEvent("egg_rock", .5)], "egg_rock"))
+    assert not window.video_effect.timer.isActive()
+    assert not window.camera_window.video.effect.timer.isActive()
+    window._on_result(RecognitionResult([GestureEvent("combo_heart", 1.)], "combo_heart"))
+    assert window.video_effect.timer.isActive()
+    window._navigate(2)
+    window._on_result(seal)
+    assert not window.practice_camera.video.effect.timer.isActive()
+    assert not window.dual_practice.image.effect.timer.isActive()
+    assert "寅印" in window.practice_gesture.text()
+
+
+def test_camera_surprises_survive_coalescing_and_stay_out_of_lesson_progress(window):
+    window.show()
+    window.runtime.set_state("preview")
+    window.monitor_button.click()
+    center = (.35, .48)
+    result = RecognitionResult([GestureEvent("egg_rainbow", 1., {"center": center})], "none")
+    window._on_result(result)
+    assert "彩虹桥" in window.gesture_label.text()
+    for overlay in (window.video_effect, window.camera_window.video.effect):
+        assert overlay.name == "egg_rainbow" and overlay.timer.isActive()
+        assert overlay.center == center and overlay.duration > 1000
+    window._navigate(2)
+    window._on_result(result)
+    assert window.practice_camera.video.effect.name == "egg_rainbow"
+    assert not window.dual_practice.image.effect.timer.isActive()
+    assert not window.dual_practice.done and window.dual_practice.index == 0
+    assert ("control", True) not in window.runtime.calls
+
+
+def test_seal_setting_defaults_on_for_existing_settings_and_validates_type():
+    assert AppSettings.from_dict({"gesture_rules_version": 2}).show_seal_effects
+    with pytest.raises(ValueError, match="show_seal_effects"):
+        AppSettings.from_dict({"show_seal_effects": "false"})
+
+
+def test_dual_practice_demo_is_local_and_only_real_steps_complete_the_challenge(window):
+    window.show()
+    window._navigate(2)
+    lesson = window.dual_practice
+    heart = RecognitionResult([GestureEvent("combo_heart", 0.)], "combo_heart")
+    lesson.demo.click()
+    window.runtime.result_ready.emit(heart)
+    assert not lesson.done and lesson.timer.isActive()
+    lesson.demo.click()
+    window.runtime.result_ready.emit(heart)
+    assert lesson.done and lesson.progress.value() == 1000
+    assert lesson.image.effect.timer.isActive() and window.practice_camera.video.effect.timer.isActive()
+    assert "双手比心" in window.practice_gesture.text() and "未配置" not in window.practice_gesture.text()
+    lesson.selection.setCurrentIndex(4)
+    for name, index in (("combo_right_open", 0), ("combo_left_open", 1),
+                        ("combo_heart", 1), ("combo_right_open", 2)):
+        window.runtime.result_ready.emit(RecognitionResult([GestureEvent(name, 1.)], name))
+        assert lesson.index == index and not lesson.done
+    window.runtime.result_ready.emit(heart)
+    assert lesson.done
+    window._reset_practice()
+    assert lesson.index == 0 and not lesson.done
+    lesson.demo.click()
+    window.practice_tabs.button(1).click()
+    assert not lesson.timer.isActive() and window.practice.isVisible()
+    assert ("control", True) not in window.runtime.calls
+
+
+@pytest.mark.parametrize("lesson_index, poses", [
+    (0, ["heart"]),
+    (1, ["spread", "together"]),
+    (2, ["fists", "open", "fists"]),
+    (3, ["left", "right"]),
+    (4, ["left", "right", "heart"]),
+])
+def test_dual_lessons_complete_with_recognized_landmarks(window, lesson_index, poses):
+    from test_combinations import heart, pair
+
+    from handbridge.recognition import GestureConfig
+    from handbridge.runtime import _HandGestures
+
+    window._navigate(2)
+    lesson = window.dual_practice
+    lesson.selection.setCurrentIndex(lesson_index)
+    recognizer = _HandGestures(GestureConfig())
+    static = {"fists": ("fist", "fist"), "open": ("open", "open"),
+              "left": ("open", "fist"), "right": ("fist", "open")}
+    for step, pose in enumerate(poses):
+        assert not lesson.done and lesson.index == step
+        for i in range(24):
+            t = (step*24 + i)/30
+            if pose == "heart":
+                hands = heart(t)
+            elif pose in ("spread", "together"):
+                delta = min(.13, max(0, (i-8)*.012))
+                x = .34-delta if pose == "spread" else .21+delta
+                hands = pair(t, x=x, y=1-x)
+            else:
+                hands = pair(t, *static[pose])
+            window._on_result(recognizer.process(hands)[0])
+    assert lesson.done and lesson.progress.value() == 1000
+    assert ("control", True) not in window.runtime.calls
+
+
+@pytest.mark.parametrize("title", ["千鸟", "火遁 · 豪火球之术", "火遁 · 龙火之术", "通灵之术"])
+def test_hidden_sequences_use_live_timing_without_advancing_practice(window, title):
+    from test_combinations import seal
+
+    from handbridge.recognition import GestureConfig
+    from handbridge.runtime import _HandGestures
+    from handbridge.seals import TECHNIQUES
+
+    window.show()
+    window._navigate(2)
+    window.runtime.set_state("preview")
+    rec = _HandGestures(GestureConfig())
+    for index, name in enumerate(TECHNIQUES[title]):
+        for i in range(22):
+            result, _ = rec.process(seal((22*index+i)/30, name))
+            window._on_result(result)
+            if result.events:
+                overlay = window.practice_camera.video.effect
+                assert overlay.timer.isActive() and overlay.name == name
+                assert overlay.technique == (title if index+1 == len(TECHNIQUES[title]) else "charge")
+                assert overlay.center == result.events[0].data["center"]
+    lesson = window.dual_practice
+    assert not lesson.done and lesson.index == 0 and lesson.progress.value() == 0
+    assert not lesson.image.effect.timer.isActive()
+    assert ("control", True) not in window.runtime.calls
+    window.runtime.set_state("stopped")
+    assert not window.practice_camera.video.effect.timer.isActive()
+
+
+@pytest.mark.parametrize("name", ["combo_horse", "combo_tiger", "combo_cross"])
+def test_seal_video_and_mini_preview_play_once_per_event(window, name):
+    window.show()
+    window.runtime.set_state("preview")
+    window.monitor_button.click()
+    center = (.25, .4)
+    window._on_result(RecognitionResult([GestureEvent(name, 1., {"center": center})], name))
+    for overlay in [window.video_effect, window.camera_window.video.effect]:
+        assert overlay.name == name and overlay.center == center and overlay.timer.isActive()
+        overlay.stop()
+    window._on_result(RecognitionResult([], name))
+    assert not window.video_effect.timer.isActive() and not window.camera_window.video.effect.timer.isActive()
+
+
+def test_clone_effect_copies_only_the_live_middle_strip_and_clears_on_stop(window):
+    import numpy as np
+
+    image = np.zeros((240, 360, 3), np.uint8)
+    image[:, 120:240] = (0, 255, 0)
+    window.show()
+    window.runtime.set_state("preview")
+    window.monitor_button.click()
+    window._on_frame(image)
+    window._on_result(RecognitionResult([GestureEvent("combo_cross", 0.)], "combo_cross"))
+    for camera in (window.video, window.camera_window.video):
+        effect = window.video_effect if camera is window.video else camera.effect
+        effect.timer.stop()
+        effect.clock = type("Clock", (), {"elapsed": lambda self: 680})()
+        rendered = camera.grab().toImage()
+        pixel = rendered.pixelColor(int(rendered.width()*.25), int(rendered.height()*.5))
+        assert pixel.green() > 150 and pixel.blue() < 30
+    window.runtime.set_state("stopped")
+    assert window.video.source is None and window.camera_window.video.image is None
+    assert not window.video_effect.isVisible() and not window.camera_window.isVisible()
+
+
+def test_practice_follows_selected_custom_rule_with_shared_prefix(window):
+    from test_custom_combos import A, B, C, engine, frame, rule
+
+    rules = [rule(A, B), rule(A, C, name="另一条"), rule(B, name="停用", enabled=False)]
+    window.settings.profiles["default"]["custom_combos"] = rules
+    rec = engine(*rules)
+    window._navigate(2)
+    lesson = window.dual_practice
+    assert lesson.selection.findData("停用") < 0
+    lesson.selection.setCurrentIndex(lesson.selection.findData("另一条"))
+    assert lesson.target == "另一条"
+    for t, pose in [(0., A), (.1, A), (.2, A)]:
+        window._on_result(rec.process(frame(t, pose))[0])
+    assert lesson.index == 1 and lesson.progress.value() == 500
+    window._on_result(RecognitionResult([]))
+    assert lesson.index == 0 and lesson.progress.value() == 0
+    window._on_result(RecognitionResult([GestureEvent("custom_combo", .3, {"name": "保存"})]))
+    assert not lesson.done
+    for t in (.32, .52):
+        window._on_result(rec.process(frame(t, C))[0])
+    assert lesson.done
+
+
+def test_preview_mini_and_embedded_camera_clear_on_stop_and_do_not_steal_focus(window):
+    import numpy as np
+    from PySide6.QtCore import Qt
+
+    window.show()
+    runtime = window.runtime
+    runtime.set_state("preview")
+    panel = window.camera_window
+    window.monitor_button.click()
+    assert panel.isVisible() and not runtime.mini_preview_visible
+    assert panel.windowFlags() & Qt.WindowType.WindowTransparentForInput
+    assert panel.windowFlags() & Qt.WindowType.WindowDoesNotAcceptFocus
+    image = np.full((120, 160, 3), [40, 50, 60], np.uint8)
+    runtime.frame_ready.emit(image)
+    image[:] = 0
+    assert panel.video.image.pixelColor(0, 0).red() == 60
+    window._navigate(2)
+    assert not panel.isVisible() and panel.video.image is None
+    assert not window.monitor_button.isEnabled()
+    runtime.frame_ready.emit(image)
+    runtime.metrics_changed.emit({"hand_gestures": {"Left": "heart", "Right": "heart"}, "fps": 30})
+    assert all("比心" in tag.text() for tag in window.practice_camera.sides)
+    assert window.practice_camera.video.image.width() == 160
+    runtime.set_state("stopped")
+    runtime.frame_ready.emit(image)
+    assert window.practice_camera.video.image is None
+    runtime.replay_active = True
+    runtime.set_state("preview")
+    assert not panel.isVisible() and not window.monitor_button.isEnabled()
+
+
 def test_camera_failure_cancels_direct_control_and_retry_needs_a_fresh_request(window):
     window.control_button.click()
     assert window.runtime.state == "starting"
@@ -347,11 +616,20 @@ def test_one_click_waits_for_live_frame_and_bar_does_not_take_focus(window):
     assert bar.windowFlags() & Qt.WindowType.WindowDoesNotAcceptFocus
     assert bar.testAttribute(Qt.WidgetAttribute.WA_ShowWithoutActivating)
     assert not window.runtime.preview_visible
+    panel = window.camera_window
+    assert panel.isVisible() and window.runtime.mini_preview_visible
+    area = bar.screen().availableGeometry()
+    assert panel.y() == area.top()+16 and panel.x()+panel.width() == area.right()-15
+    bar.camera.click()
+    assert not panel.isVisible() and not window.runtime.mini_preview_visible
+    bar.camera.click()
+    assert panel.isVisible() and window.runtime.mini_preview_visible
     window.runtime.profile_changed.emit("browser", "阅读 - Edge")
     window.runtime.result_ready.emit(RecognitionResult([], "move"))
     assert "网页浏览器" in bar.detail.text() and "食指移动" in bar.detail.text()
     window.pause_control()
     assert window.runtime.state == "paused"
+    assert panel.isVisible()
     assert bar.pause.text() == "继续" and "已暂停" in bar.title.text()
     bar.pause.click()
     assert window.runtime.state == "controlling"
@@ -359,6 +637,7 @@ def test_one_click_waits_for_live_frame_and_bar_does_not_take_focus(window):
     assert window.runtime.state == "paused"
     bar.back.click()
     assert window.runtime.state == "preview" and not bar.isVisible()
+    assert not panel.isVisible() and not window.runtime.mini_preview_visible
     assert not window.isMinimized() and window.runtime.preview_visible
     assert window.runtime.calls.count("start") == 1
 

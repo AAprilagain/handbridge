@@ -63,7 +63,9 @@ class PracticeCanvas(QWidget):
                 if self.dragging:
                     if event_cursor is not None:
                         self.box = QPointF(*event_cursor)
-                    if 0.62 <= self.box.x() <= 0.86 and 0.38 <= self.box.y() <= 0.68:
+                    if event.data.get("cancelled"):
+                        self.feedback = "拖拽已取消，请重新定位"
+                    elif 0.62 <= self.box.x() <= 0.86 and 0.38 <= self.box.y() <= 0.68:
                         self.drops += 1
                         self.feedback = "拖放成功！试试伸出食指与中指，再上下移动手掌"
                     else:

@@ -17,6 +17,7 @@ from PySide6.QtWidgets import QApplication
 
 from handbridge import runtime as runtime_module
 from handbridge.actions import ActionExecutor, RecordingBackend
+from handbridge.combinations import EGG_LABELS
 from handbridge.models import GestureEvent, HandFrame, HandSample, RecognitionResult
 from handbridge.recognition import GestureConfig
 from handbridge.recording import LandmarkRecorder, read_recording
@@ -265,12 +266,21 @@ def test_desktop_bar_routes_windows_mouse_and_shortcuts_without_video(make_runti
     runtime._window_provider = lambda: title[0]
     window = MainWindow(settings, SettingsStore(tmp_path / "settings.json"), runtime)
     frames = []
+    minis = []
+    runtime.mini_frame_ready.connect(minis.append)
     runtime.frame_ready.connect(frames.append)
     try:
         window.show()
         window.control_button.click()
         spin_until(lambda: runtime.state == "controlling")
         assert window.isMinimized() and frames and not runtime.preview_visible
+        spin_until(lambda: bool(minis))
+        height, width = minis[-1].shape[:2]
+        assert 0 < width <= 352 and 0 < height <= 264
+        assert window.camera_window.video.image is not None
+        window.desktop_bar.camera.click()
+        assert not runtime.mini_preview_visible
+        minis.clear()
         harness.script.queue("move", "click", "scroll", "swipe_left")
         spin_until(lambda: ("up", "alt") in calls)
         assert calls == [("move", 0, 450), ("mouse", 2, 0), ("mouse", 4, 0),
@@ -282,7 +292,7 @@ def test_desktop_bar_routes_windows_mouse_and_shortcuts_without_video(make_runti
         spin_until(lambda: calls[-1:] == [("mouse", 2, 0)])
         assert calls[-6:] == [("down", "ctrl"), ("down", "s"), ("up", "s"), ("up", "ctrl"),
                               ("move", 0, 450), ("mouse", 2, 0)]
-        assert not frames
+        assert not frames and not minis
         window.desktop_bar.pause.click()
         assert calls[-1] == ("mouse", 4, 0) and not harness.executor.held_buttons
         count = len(calls)
@@ -629,6 +639,29 @@ def test_camera_disconnect_reports_error_and_releases_pressed_input(make_runtime
     assert not harness.executor.held_buttons
     assert ("mouse_up", "left") in harness.backend.events
     assert errors and "连续读取失败" in errors[-1]
+
+
+def test_easter_eggs_reach_preview_without_dispatching_desktop_input(make_runtime, monkeypatch):
+    harness = make_runtime()
+    observed, dispatched = [], []
+    execute = harness.executor.execute
+
+    def record(event, *args):
+        dispatched.append(event.name)
+        return execute(event, *args)
+
+    monkeypatch.setattr(harness.executor, "execute", record)
+    harness.runtime.result_ready.connect(lambda r: observed.extend(e.name for e in r.events))
+    harness.start()
+    harness.runtime.set_control_enabled(True)
+    harness.script.queue(*EGG_LABELS)
+    spin_until(lambda: len(observed) == len(EGG_LABELS))
+    assert observed == list(EGG_LABELS)
+    assert not dispatched and not harness.backend.events
+    harness.script.queue("click")
+    spin_until(lambda: "click" in observed)
+    assert dispatched == ["click"]
+    assert harness.backend.events[-1] == ("click", "left", 1)
 
 
 def test_slow_backend_and_delayed_ui_poll_preserve_all_discrete_events(make_runtime):

@@ -166,6 +166,23 @@ def test_fast_search_resumes_on_loss_handover_or_ambiguity(monkeypatch):
     assert not process(.09, "Right")[1]
 
 
+def test_short_dropout_does_not_hand_pointer_to_observer(monkeypatch):
+    _, process = _simulated_fast_tracker(monkeypatch)
+    assert process(0., "Right", "Left")[0].primary.handedness == "Right"
+    missing, _ = process(.033, "Left")
+    assert not missing.primary.landmarks and missing.others[0].handedness == "Left"
+    assert process(.066, "Left", "Right")[0].primary.handedness == "Right"
+    assert not process(.1, "Left")[0].primary.landmarks
+    assert process(.16, "Left")[0].primary.handedness == "Left"
+
+
+def test_partially_unlabelled_pair_cannot_move_pointer(monkeypatch):
+    _, process = _simulated_fast_tracker(monkeypatch)
+    frame, _ = process(0., "Right", "Unknown")
+    assert not frame.primary.landmarks
+    assert len(frame.visible) == 2 and all(h.handedness == "Unknown" for h in frame.visible)
+
+
 def test_standard_model_only_skips_search_during_solo_pointer_motion(monkeypatch):
     mp = Mock(__version__="0.10.21")
     mp.tasks.BaseOptions = _FakeBaseOptions

@@ -123,6 +123,94 @@ def test_priority_and_rule_and_global_switches():
     assert not run(engine(rule(pair), enabled=False), timeline)
 
 
+@pytest.mark.parametrize("fps", [15, 30, 60])
+@pytest.mark.parametrize("interruption", ["missing", "ambiguous", "neutral", "other"])
+def test_held_shortcut_survives_flicker_without_mouse_or_key_leaks(fps, interruption):
+    other = ("open", "pointer")
+    rec = engine(rule(A, hold=.05, cooldown=0), rule(other, name="另一条", hold=.05))
+    events = []
+    for i in range(fps * 2):
+        t = i / fps
+        hands = frame(t, A)
+        if fps <= i < fps + (2 if interruption == "other" else 1):
+            hands = {
+                "missing": HandFrame(hands.primary),
+                "ambiguous": HandFrame(hands.primary, (hands.primary,)),
+                "neutral": frame(t, ("neutral", "pointer")),
+                "other": frame(t, other),
+            }[interruption]
+        events.extend(rec.process(hands)[0].events)
+    assert [(e.name, e.data.get("name")) for e in events] == [("custom_combo", "保存")]
+
+
+def test_profile_switch_does_not_send_another_shortcut_or_erase_cooldown():
+    profiles = {
+        "default": {"custom_combos": [rule(A, hold=.1, hotkey="alt+tab", cooldown=1.5)]},
+        "browser": {"custom_combos": [rule(A, hold=.1, hotkey="ctrl+w", cooldown=0)]},
+    }
+    rec = _HandGestures(GestureConfig(), profiles)
+    backend = RecordingBackend()
+    executor = ActionExecutor(backend)
+    for i in range(26):
+        profile = "browser" if 3 <= i < 7 else "default"
+        pose = ("neutral", "neutral") if i in (8, 9, 20, 21) else A
+        result = rec.process(frame(i / 10, pose), profile)[0]
+        for event in result.events:
+            executor.execute(event, profiles[profile], profile)
+    chord = [("key_down", "alt"), ("key_down", "tab"), ("key_up", "tab"), ("key_up", "alt")]
+    assert backend.events == chord * 2
+    assert not executor.held_keys and not executor.held_buttons
+
+
+@pytest.mark.parametrize("middle", [("open", "fist"), ("fist", "open")])
+def test_hands_can_finish_a_step_at_different_times_without_firing_builtin(middle):
+    rec = engine(rule(B, ("fist", "fist"), timeout=1.2))
+    events = run(rec, [(i / 30, B if i < 10 else middle if i < 25 else ("fist", "fist"))
+                       for i in range(42)])
+    assert [event.name for event in events] == ["custom_combo"]
+
+
+def test_pinch_hysteresis_does_not_switch_shortcuts_inside_buffer_band():
+    rec = engine(rule(("fist", "pinch"), name="捏合", hold=.1, cooldown=0),
+                 rule(A, hold=.1, cooldown=0))
+    events = []
+    for i in range(48):
+        t = i / 30
+        ratio = .17 if i < 10 else .27 if i < 30 else .6
+        hands = replace(frame(t, A), primary=hand(t, "pointer", pinch=ratio))
+        events.extend(rec.process(hands)[0].events)
+    assert [e.data["name"] for e in events] == ["捏合", "保存"]
+    assert events[-1].timestamp >= 1.1
+
+
+def test_new_hand_cannot_turn_an_existing_single_tap_into_a_shortcut():
+    rec = engine(rule(("fist", "pinch"), hold=.05))
+    rec.process(HandFrame(hand(0.)))
+    rec.process(HandFrame(hand(.04, pinch=.1)))
+    events = run(rec, [(.08, ("fist", "pinch")), (.14, ("fist", "pinch")),
+                       (.18, A), (.22, A)])
+    assert [e.name for e in events if e.name != "move"] == ["click"]
+
+
+def test_existing_scroll_keeps_control_when_the_other_hand_enters():
+    rec = engine(rule(("open", "two_finger_scroll"), hold=.1))
+    events = []
+    for i in range(26):
+        t = i/30
+        right = hand(t, "two_finger_scroll", y=.7 - .012*i)
+        others = () if i < 8 else (replace(hand(t, "open"), handedness="Left"),)
+        events.extend(rec.process(HandFrame(right, others))[0].events)
+    assert events and {e.name for e in events} == {"scroll"}
+
+
+def test_pending_rule_cancels_immediately_but_single_pointer_waits_for_stable_exit():
+    rec = engine(rule(A, B))
+    assert not run(rec, [(0., A), (.2, A)])
+    assert not rec.process(HandFrame(hand(.23)))[0].events
+    assert rec.process(HandFrame(hand(.34)))[0].gesture == "move"
+    assert not run(rec, [(.4, B), (.6, B)])
+
+
 def test_custom_rule_does_not_swallow_existing_drag_or_release():
     rec = engine(rule(("open", "pinch")))
     events = []

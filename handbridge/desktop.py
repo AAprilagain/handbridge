@@ -62,6 +62,11 @@ class DesktopBar(QWidget):
         self.pause = QPushButton("暂停")
         self.pause.setObjectName("primary")
         self.pause.setToolTip("暂停桌面输入，保留识别")
+        self.camera = QPushButton("摄像小窗")
+        self.camera.setCheckable(True)
+        self.camera.setChecked(True)
+        self.camera.setObjectName("mappingTab")
+        self.camera.setToolTip("显示或隐藏右上角实时画面，不影响控制")
         self.back = QPushButton("操作台")
         self.back.setAccessibleName("返回操作台")
         self.back.setToolTip("关闭桌面输入并返回操作台")
@@ -69,7 +74,7 @@ class DesktopBar(QWidget):
         self.stop = QPushButton("停止")
         self.stop.setObjectName("danger")
         self.stop.setToolTip("结束识别并释放摄像头")
-        for btn in (self.pause, self.back, self.stop):
+        for btn in (self.camera, self.pause, self.back, self.stop):
             btn.setFocusPolicy(Qt.FocusPolicy.NoFocus)
             row.addWidget(btn)
         self.set_paused(False)
