@@ -56,7 +56,7 @@ class PracticeCanvas(QWidget):
                 box = self._position((self.box.x(), self.box.y()))
                 self.dragging = QRectF(box.x() - 36, box.y() - 28, 72, 56).contains(point)
                 if self.dragging:
-                    self.feedback = "保持捏合，移动到右侧虚线框后松开"
+                    self.feedback = "可握拳移动到右侧虚线框，伸直食指放下"
             elif event.name == "drag" and self.dragging and event_cursor is not None:
                 self.box = QPointF(*event_cursor)
             elif event.name == "drag_end":
@@ -120,7 +120,7 @@ class PracticeCanvas(QWidget):
         painter.setPen(QPen(QColor("#516b8f"), 2, Qt.PenStyle.DashLine))
         painter.drawRoundedRect(drop, 14, 14)
         painter.setPen(QColor("#92a5bd"))
-        painter.drawText(drop, Qt.AlignmentFlag.AlignCenter, "拖到这里\n保持捏合 → 松开")
+        painter.drawText(drop, Qt.AlignmentFlag.AlignCenter, "拖到这里\n伸直食指放下")
         box = self._position((self.box.x(), self.box.y()))
         painter.setPen(Qt.PenStyle.NoPen)
         painter.setBrush(QColor("#63e2c8") if self.dragging else QColor("#4c82e8"))

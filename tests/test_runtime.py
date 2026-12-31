@@ -152,6 +152,46 @@ def make_runtime(qt_app, monkeypatch):
         harness.runtime._poll_timer.stop()
 
 
+def test_desktop_speedup_preserves_active_combos_and_handedness():
+    screen = (0, 0, 1920, 1080)
+    settings = AppSettings()
+    decide = runtime_module._hand_limit
+    assert decide(settings, None) == 2
+    assert decide(settings, screen) == 1
+    assert decide(replace(settings, single_hand_speedup=False), screen) == 2
+    for side in ("Left", "Right"):
+        assert decide(replace(settings, dominant_hand=side), screen) == 2
+    settings.profiles["browser"]["combo_spread"] = "zoom_in"
+    assert decide(settings, screen) == 2
+    assert decide(replace(settings, combo_enabled=False), screen) == 1
+    settings.profiles["browser"]["combo_spread"] = "do_nothing"
+    rule = {"enabled": True}
+    settings.profiles["default"]["custom_combos"] = [rule]
+    assert decide(settings, screen) == 2
+    rule["enabled"] = False
+    assert decide(settings, screen) == 1
+
+
+def test_desktop_and_preview_switch_hand_limits_without_reopening_camera(make_runtime):
+    class SwitchingTracker(FakeTracker):
+        limit = 2
+
+        def set_hand_limit(self, limit):
+            changed = limit != self.limit
+            self.limit = limit
+            return changed
+
+    harness = make_runtime(tracker_factory=SwitchingTracker)
+    harness.start()
+    tracker = harness.trackers[0]
+    assert tracker.limit == 2
+    harness.runtime.set_desktop_rect((0, 0, 3840, 2160))
+    spin_until(lambda: tracker.limit == 1)
+    harness.runtime.set_desktop_rect(None)
+    spin_until(lambda: tracker.limit == 2)
+    assert len(harness.captures) == len(harness.trackers) == 1
+
+
 def test_camera_open_failure_reports_error_and_can_retry(make_runtime):
     attempts = 0
 
@@ -172,6 +212,41 @@ def test_camera_open_failure_reports_error_and_can_retry(make_runtime):
     harness.start()
     assert attempts == 2
     assert not harness.backend.events
+
+
+def test_stop_during_camera_start_cancels_without_preview_or_error(make_runtime, monkeypatch):
+    started = threading.Event()
+    camera = FakeCapture(opened=False)
+
+    def open_camera(index, *, cancel):
+        started.set()
+        assert cancel.wait(2)
+        return camera
+
+    monkeypatch.setattr(runtime_module, "ProcessCamera", open_camera)
+    harness = make_runtime()
+    harness.runtime._capture_factory = None
+    errors, states = [], []
+    harness.runtime.error_occurred.connect(errors.append)
+    harness.runtime.status_changed.connect(states.append)
+    harness.runtime.start()
+    spin_until(started.is_set)
+    harness.runtime.stop()
+    spin_until(lambda: harness.runtime.state == "stopped")
+    assert camera.released and not harness.trackers
+    assert not errors and "preview" not in states and not harness.backend.events
+
+
+def test_camera_open_error_includes_selected_device_and_reasons(make_runtime):
+    camera = FakeCapture(opened=False)
+    camera.open_error = "MSMF 启动超时（15 秒），DSHOW 设备未打开"
+    harness = make_runtime(capture_factory=lambda index: camera)
+    errors = []
+    harness.runtime.error_occurred.connect(errors.append)
+    harness.runtime.start()
+    spin_until(lambda: harness.runtime.state == "error")
+    assert "摄像头 1" in errors[-1] and camera.open_error in errors[-1]
+    assert camera.released and not harness.trackers
 
 
 def test_tracker_initialization_failure_releases_camera_and_allows_retry(make_runtime):
@@ -225,7 +300,7 @@ def test_preview_publishes_recognition_without_sending_input(make_runtime):
     assert not harness.executor.held_buttons
 
 
-def test_desktop_bar_routes_windows_mouse_and_shortcuts_without_video(make_runtime, monkeypatch, tmp_path):
+def test_desktop_bar_routes_input_with_only_thumbnail_video(make_runtime, monkeypatch, tmp_path):
     from handbridge import dpi
     from handbridge.actions import WindowsBackend
     from handbridge.settings import SettingsStore
@@ -251,6 +326,7 @@ def test_desktop_bar_routes_windows_mouse_and_shortcuts_without_video(make_runti
     backend._user32 = backend._api = Desktop()
     monkeypatch.setattr(backend, "_cursor_point", lambda: backend._last)
     monkeypatch.setattr(dpi, "virtual_screen", lambda: (-1600, 0, 3200, 900))
+    monkeypatch.setattr(dpi, "screen_pixels", lambda screen: (0, 0, 1600, 900))
     harness = make_runtime(backend=backend)
     runtime = harness.runtime
     settings = copy.deepcopy(runtime.settings)
@@ -268,9 +344,15 @@ def test_desktop_bar_routes_windows_mouse_and_shortcuts_without_video(make_runti
         window.control_button.click()
         spin_until(lambda: runtime.state == "controlling")
         assert window.isMinimized() and frames and not runtime.preview_visible
+        spin_until(lambda: not window.camera_overlay.image.isNull())
+        assert window.camera_overlay.image.width() == 64
+        window.desktop_bar.camera.click()
+        assert not runtime.thumbnail_visible and window.camera_overlay.image.isNull()
+        window.desktop_bar.camera.click()
+        spin_until(lambda: not window.camera_overlay.image.isNull())
         harness.script.queue("move", "click", "scroll", "swipe_left")
         spin_until(lambda: ("up", "alt") in calls)
-        assert calls == [("move", 0, 450), ("mouse", 2, 0), ("mouse", 4, 0),
+        assert calls == [("move", 800, 450), ("mouse", 2, 0), ("mouse", 4, 0),
                          ("mouse", 0x0800, 120), ("down", "alt"), ("down", "left"),
                          ("up", "left"), ("up", "alt")]
         frames.clear()
@@ -278,7 +360,7 @@ def test_desktop_bar_routes_windows_mouse_and_shortcuts_without_video(make_runti
         harness.script.queue("swipe_left", "drag_start")
         spin_until(lambda: calls[-1:] == [("mouse", 2, 0)])
         assert calls[-6:] == [("down", "ctrl"), ("down", "s"), ("up", "s"), ("up", "ctrl"),
-                              ("move", 0, 450), ("mouse", 2, 0)]
+                              ("move", 800, 450), ("mouse", 2, 0)]
         assert not frames
         window.desktop_bar.pause.click()
         assert calls[-1] == ("mouse", 4, 0) and not harness.executor.held_buttons
@@ -312,20 +394,25 @@ def test_secondary_hand_can_tap_without_interrupting_primary_or_sending_clicks()
     assert metrics["hand_gestures"] == {"Left": "click", "Right": "move"}
 
 
-def test_direct_handover_releases_drag_and_drops_observers_pending_tap():
+@pytest.mark.parametrize("move", [False, True])
+def test_direct_handover_releases_drag_and_drops_observers_pending_tap(move):
     from test_recognition import hand
 
     recognizer = runtime_module._HandGestures(GestureConfig())
-    for i in range(13):
+    for i in range(14):
         t = i * .05
-        right = hand(t, pinch=.8 if i == 0 else .1)
+        dx = max(0, i - 11) * .012 if move else 0.
+        right = hand(t, pinch=.8 if i == 0 else .1, x=.5 + dx)
         left = replace(hand(t, pinch=.8 if i < 10 else .1), handedness="Left")
         result, _ = recognizer.process(HandFrame(right, (left,)))
-    assert result.gesture == "drag"
-    for t in (.65, .70):
+    if move:
+        assert result.gesture == "drag"
+    else:
+        assert result.pinch_phase == "ready" and not result.events
+    for t in (.70, .75):
         left = replace(hand(t, pinch=.8), handedness="Left")
         result, metrics = recognizer.process(HandFrame(left))
-        expected = ["drag_end", "move"] if t == .65 else ["move"]
+        expected = ["drag_end", "move"] if move and t == .70 else ["move"]
         assert [e.name for e in result.events] == expected
         assert metrics["handedness"] == "Left"
 
@@ -354,6 +441,66 @@ def test_preview_wakes_ui_without_waiting_for_timer(make_runtime):
         assert not harness.backend.events
     finally:
         runtime._poll_timer.start()
+
+
+def test_live_capture_maps_camera_box_to_one_screen_at_a_time(make_runtime, monkeypatch):
+    from test_recognition import hand
+
+    from handbridge.actions import WindowsBackend
+    from handbridge.recognition import GestureRecognizer
+
+    class Pointer(FakeTracker):
+        tip = (.5, .311)
+
+        def process(self, frame, timestamp):
+            x, y = self.tip
+            return hand(timestamp, x=x+.064, y=y+.312, pinch=.8)
+
+    class Desktop:
+        point = None
+
+        def SetCursorPos(self, x, y):
+            self.point = x, y
+
+    backend = WindowsBackend()
+    desktop = Desktop()
+    backend._user32 = desktop
+    monkeypatch.setattr(backend, "_cursor_point", lambda: desktop.point)
+    harness = make_runtime(backend=backend, tracker_factory=Pointer)
+    monkeypatch.setattr(runtime_module, "GestureRecognizer", GestureRecognizer)
+    harness.start()
+    runtime = harness.runtime
+    runtime.set_desktop_rect((0, 0, 3840, 2160))
+    runtime.set_control_enabled(True)
+    spin_until(lambda: desktop.point == (1920, 1080))
+    # A 4:3 camera leaves half the frame below the 16:9 guide for the palm.
+    # At 6% of the camera box the 16:9 long-axis gain is 1/4. The
+    # unmodified 1.2% border keeps absolute edge pixels addressable.
+    harness.trackers[0].tip = (.248 + .06 * .504, .311)
+    spin_until(lambda: abs(desktop.point[0] - 92) <= 2)
+    harness.trackers[0].tip = (.752, .50)
+    spin_until(lambda: desktop.point == (3839, 2159))
+    runtime.set_desktop_rect((-1920, 0, 1920, 1080))
+    spin_until(lambda: desktop.point == (-1, 1079))
+    harness.trackers[0].tip = (.248, .122)
+    spin_until(lambda: desktop.point == (-1920, 0))
+
+
+def test_switch_monitor_ends_drag_without_reopening_camera(make_runtime):
+    harness = make_runtime()
+    runtime = harness.runtime
+    harness.start()
+    runtime.set_desktop_rect((0, 0, 3840, 2160))
+    runtime.set_control_enabled(True)
+    harness.script.queue("drag_start")
+    spin_until(lambda: "left" in harness.executor.held_buttons)
+    revision = runtime._revision
+    runtime.set_desktop_rect((0, 0, 3840, 2160))
+    assert runtime._revision == revision and harness.executor.held_buttons
+    runtime.set_desktop_rect((-1920, 0, 1920, 1080))
+    assert not harness.executor.held_buttons and runtime._revision != revision
+    assert len(harness.captures) == 1 and runtime.state == "controlling"
+    assert runtime.settings.movement_rect == AppSettings().movement_rect
 
 
 def test_configuration_reused_until_control_or_settings_change(make_runtime):
@@ -396,9 +543,9 @@ def test_pausing_stopping_or_changing_profile_releases_drag(make_runtime, operat
         assert not harness.captures[-1].released
 
 
-@pytest.mark.parametrize("stage", ["prepare", "pinch", "drag"])
+@pytest.mark.parametrize("stage", ["prepare", "pinch", "ready", "drag"])
 def test_pause_replaces_real_recognizer_and_drops_locked_position(make_runtime, monkeypatch, stage):
-    from test_recognition import bending_hand
+    from test_recognition import bending_hand, drag_motion
 
     from handbridge.recognition import GestureRecognizer
 
@@ -427,9 +574,14 @@ def test_pause_replaces_real_recognizer_and_drops_locked_position(make_runtime, 
     if stage != "prepare":
         current[0] = bending_hand(.06, .1, .02)
         spin_until(lambda: instances[-1]._pinch_cursor is not None)
+    if stage in {"ready", "drag"}:
+        for sample in drag_motion(.06)[:3 if stage == "ready" else 4]:
+            current[0] = sample
+            spin_until(lambda: instances[-1]._last_timestamp == current[0].timestamp)
     if stage == "drag":
-        current[0] = bending_hand(.71, .1, .03)
         spin_until(lambda: "left" in harness.executor.held_buttons)
+    else:
+        assert not harness.executor.held_buttons
     before = len(instances)
     harness.runtime.pause()
     spin_until(lambda: len(instances) > before)
@@ -438,6 +590,8 @@ def test_pause_replaces_real_recognizer_and_drops_locked_position(make_runtime, 
     assert not any(event[0] == "click" for event in harness.backend.events)
     if stage == "drag":
         assert harness.backend.events[-1] == ("mouse_up", "left")
+    else:
+        assert not any(e[0] in {"mouse_down", "mouse_up"} for e in harness.backend.events)
 
 
 def test_two_hand_shortcut_only_runs_once_while_control_is_enabled(make_runtime, monkeypatch):

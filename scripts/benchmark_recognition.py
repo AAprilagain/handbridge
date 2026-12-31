@@ -77,7 +77,8 @@ class Scenario:
                     # The open gap must be long enough for a 15 fps camera to see a
                     # release; the release debounce and confirmation live inside it.
                     closed = closed or .32 <= timestamp < .5
-                sample = synthetic_hand(timestamp, pinch=.1 if closed else .6)
+                dx = min(.16, max(0., timestamp - .55) * .3) if self.name == "drag" else 0.
+                sample = synthetic_hand(timestamp, pinch=.1 if closed else .6, x=.5 + dx)
             elif self.name in {"fist_open", "open_fist"}:
                 source, target, bridge = (("fist", "open", "two_finger_scroll")
                                           if self.name == "fist_open"

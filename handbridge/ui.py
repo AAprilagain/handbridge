@@ -5,7 +5,7 @@ from datetime import datetime
 from pathlib import Path
 
 from PySide6.QtCore import QEvent, Qt, QTimer, Signal
-from PySide6.QtGui import QCloseEvent, QImage, QPixmap
+from PySide6.QtGui import QCloseEvent, QGuiApplication, QImage, QPixmap
 from PySide6.QtWidgets import (
     QAbstractItemView,
     QButtonGroup,
@@ -36,10 +36,11 @@ from PySide6.QtWidgets import (
     QWidget,
 )
 
+from . import dpi
 from .actions import compatible_actions
 from .calibration import CalibrationWizard
 from .combo_editor import CustomComboPage
-from .desktop import DesktopBar
+from .desktop import CameraOverlay, DesktopBar
 from .feedback import AudioFeedback
 from .practice import PracticeCanvas
 from .profiles import (
@@ -65,6 +66,7 @@ STATE_LABELS = {
 
 HAND_NAMES = {"Left": "左手", "Right": "右手"}
 HAND_GESTURES = {
+    "pinch_idle": "捏合（未定位）",
     **GESTURE_LABELS, "pinch": "捏合", "scroll_ready": "准备滚动", "scroll": "双指滚动",
     "drag_start": "开始拖拽", "drag_end": "结束拖拽", "open": "张掌", "fist": "握拳",
     "neutral": "手型待确认", "rest": "休息", "middle_scroll": "单中指",
@@ -161,6 +163,17 @@ class MainWindow(QMainWindow):
         self.setMinimumSize(1080, 720)
         self.setStyleSheet(Path(__file__).with_name("style.qss").read_text(encoding="utf-8"))
         self.desktop_bar = DesktopBar(self.styleSheet())
+        self._target_screen = None
+        self._screen_key = None
+        self._screen_timer = QTimer(self)
+        self._screen_timer.setInterval(500)
+        self._screen_timer.timeout.connect(self._refresh_screen)
+        self.desktop_bar.switch.clicked.connect(self._switch_screen)
+        self.desktop_bar.moved_to_screen.connect(self._select_screen)
+        self.camera_overlay = CameraOverlay()
+        self.destroyed.connect(self.camera_overlay.deleteLater)
+        self.desktop_bar.camera.toggled.connect(self._toggle_camera_overlay)
+        self.desktop_bar.swap.clicked.connect(self.camera_overlay.switch_side)
         self.desktop_bar.pause.clicked.connect(self._toggle_desktop_pause)
         self.desktop_bar.return_requested.connect(self._return_to_console)
         self.desktop_bar.stop.clicked.connect(self.runtime.stop)
@@ -479,12 +492,20 @@ class MainWindow(QMainWindow):
         self.setting_skeleton = QCheckBox("显示手部骨架")
         self.setting_audio = QCheckBox("单击时播放提示音")
         self.setting_fast_tap = QCheckBox("短捏合明确松开时立即点击")
+        self.setting_adaptive = QCheckBox("快移跟手，停稳时减少抖动")
+        self.setting_adaptive.setToolTip(
+            "快速移动时短暂预测，慢移时减少抖动。检测到捏合带动食指时，光标会复位到弯指前。"
+        )
+        self.setting_single = QCheckBox("桌面单手加速")
+        self.setting_single.setToolTip("自动选手且没有启用的双手动作时，桌面模式只跟踪一只手。关闭可始终跟踪双手。")
         self.setting_fast_tap.setToolTip("连续捏合至少三帧并清晰伸回食指时，省去一帧等待。容易误点时可关闭。")
         self.setting_advanced = QCheckBox("启用挥手 / 握拳开合（需在映射中配置动作）")
         self.setting_mirror.toggled.connect(self._settings_changed)
         self.setting_skeleton.toggled.connect(self._settings_changed)
         self.setting_audio.toggled.connect(self._settings_changed)
         self.setting_fast_tap.toggled.connect(self._settings_changed)
+        self.setting_adaptive.toggled.connect(self._settings_changed)
+        self.setting_single.toggled.connect(self._settings_changed)
         self.setting_advanced.toggled.connect(self._settings_changed)
         self.hand_combo = QComboBox()
         for text, value in (("自动（先入镜的手）", "Any"), ("左手", "Left"), ("右手", "Right")):
@@ -497,8 +518,9 @@ class MainWindow(QMainWindow):
         form.addRow("快速点击", self.setting_fast_tap)
         form.addRow("扩展手势", self.setting_advanced)
         form.addRow("操作手", self.hand_combo)
+        form.addRow("检测加速", self.setting_single)
         inner.addLayout(form)
-        inner.addWidget(label("操作手负责指针和点击。双手同时入镜时，自动模式优先右手。双手组合可在「手势映射」中单独配置。", "muted", True))
+        inner.addWidget(label("单手加速时请只伸出操作手。指定左右手或绑定双手动作后，系统自动恢复双手检测。", "muted", True))
         inner.addWidget(button("启动首次校准向导", self._calibrate))
         inner.addWidget(label("检测与关键点处理均在本机完成。录制不会保存原始视频。", "muted", True))
         inner.addStretch()
@@ -507,11 +529,12 @@ class MainWindow(QMainWindow):
         form = QFormLayout()
         form.setSpacing(12)
         self.spin_fields = {}
+        form.addRow("自适应指针", self.setting_adaptive)
         field_specs = (
             ("smoothing", "移动响应", 0.05, 1.0, 0.05, ""),
             ("pinch_close", "捏合闭合阈值", 0.05, 0.8, 0.01, ""),
             ("pinch_open", "捏合松开阈值", 0.10, 1.0, 0.01, ""),
-            ("drag_hold", "拖拽保持", 0.2, 2.0, 0.05, " 秒"),
+            ("drag_hold", "拖拽准备时间", 0.2, 2.0, 0.05, " 秒"),
             ("double_click_interval", "双击间隔", 0.15, 0.8, 0.05, " 秒"),
             ("click_snap", "双击落点吸附半径", 0.005, 0.2, 0.005, ""),
             ("scroll_hold", "双指滚动确认", 0.1, 1.5, 0.05, " 秒"),
@@ -526,6 +549,8 @@ class MainWindow(QMainWindow):
             if step < .01:
                 spin.setDecimals(3)
             spin.setSuffix(suffix)
+            if key == "smoothing":
+                spin.setToolTip("数值越低越稳，越高越跟手。设为 1.00 时关闭指针滤波。")
             if key == "combo_distance":
                 spin.setToolTip("按画面比例计算，0.12 表示水平移动时两掌间距改变画面宽度的 12%。数值越小越灵敏。")
             spin.valueChanged.connect(self._settings_changed)
@@ -546,11 +571,12 @@ class MainWindow(QMainWindow):
             self.rect_fields.append(spin)
             form.addRow(text, spin)
         inner.addLayout(form)
-        inner.addWidget(label("区域内的手部移动会映射到整个屏幕。每个值表示画面比例。", "muted", True))
+        inner.addWidget(label("数值是画面比例。控制时绿框映射整屏，外侧虚线预留活动空间。"
+                              "手腕容易出画面时，可将上、下边界一起调小。", "muted", True))
         grid.addWidget(frame, 1, 0)
         frame, inner = card("使用提示")
         inner.addWidget(label("全局暂停\nCtrl + Alt + Space", "metric", True))
-        inner.addWidget(label("• 先伸食指定位，再短捏合：单击\n• 持续捏合：拖拽，松开释放\n• 食指与中指伸出，拇指远离：保持后上下移动手掌滚动\n• 握拳与张掌各保持约 0.2 秒后切换：开合动作\n• 挥手 / 开合需开启扩展并配置动作；握拳不区分拇指位置", "muted", True))
+        inner.addWidget(label("• 伸食指定位，捏合再松开即可单击\n• 捏住等拖拽就绪，再移动整只手。拖动中可以握拳，伸直食指放下\n• 伸出食指与中指，拇指远离，保持后上下移动手掌滚动\n• 握拳与张掌各保持约 0.2 秒后切换可触发开合动作\n• 挥手和开合需开启扩展并配置动作，握拳不区分拇指位置", "muted", True))
         inner.addWidget(label("桌面控制始终需要你在控制台明确开启；切换页面后会回到预览。", "muted", True))
         inner.addStretch()
         grid.addWidget(frame, 1, 1)
@@ -569,6 +595,7 @@ class MainWindow(QMainWindow):
 
     def _connect_runtime(self):
         self.runtime.frame_ready.connect(self._on_frame)
+        self.runtime.thumbnail_ready.connect(self.camera_overlay.set_frame)
         self.runtime.status_changed.connect(self._on_status)
         self.runtime.result_ready.connect(self._on_result)
         self.runtime.metrics_changed.connect(self._on_metrics)
@@ -618,10 +645,54 @@ class MainWindow(QMainWindow):
         self.entering_desktop.emit()
         self.showMinimized()
         self.desktop_bar.update_feedback(self.active_profile_label.text(), "等待手部")
-        self.desktop_bar.present(screen)
+        self._select_screen(screen)
+        self._screen_timer.start()
         self.runtime.set_control_enabled(True)
         if self.runtime.state != "controlling":
             self._return_to_console()
+
+    def _select_screen(self, screen):
+        if not self._desktop_active:
+            return
+        self._target_screen = screen
+        self._refresh_screen()
+
+    def _switch_screen(self):
+        screens = QGuiApplication.screens()
+        if screens:
+            current = screens.index(self._target_screen) if self._target_screen in screens else -1
+            self._select_screen(screens[(current + 1) % len(screens)])
+
+    def _refresh_screen(self):
+        if not self._desktop_active:
+            return
+        screens = QGuiApplication.screens()
+        if not screens:
+            self.pause_control()
+            return
+        if self._target_screen not in screens:
+            self._target_screen = QGuiApplication.primaryScreen()
+        screen = self._target_screen
+        rect = dpi.screen_pixels(screen)
+        key = screen, rect, screen.availableGeometry(), screen.devicePixelRatio(), len(screens)
+        if key == self._screen_key:
+            return
+        self._screen_key = key
+        self.runtime.set_desktop_rect(rect)
+        self.desktop_bar.set_resolution(*rect[2:])
+        self.desktop_bar.switch.setEnabled(len(screens) > 1)
+        self.desktop_bar.switch.setToolTip(
+            f"当前屏幕 {rect[2]} × {rect[3]}　点击切换到下一块屏幕")
+        self.desktop_bar.present(screen)
+        self._toggle_camera_overlay(self.desktop_bar.camera.isChecked())
+
+    def _toggle_camera_overlay(self, checked):
+        self.desktop_bar.camera.setText("隐藏画面" if checked else "显示画面")
+        self.runtime.thumbnail_visible = self._desktop_active and checked
+        if self.runtime.thumbnail_visible:
+            self.camera_overlay.present(self._target_screen)
+        else:
+            self.camera_overlay.hide()
 
     def pause_control(self):
         # The global pause must also cancel an outstanding camera-start request.
@@ -642,9 +713,13 @@ class MainWindow(QMainWindow):
         if not self._desktop_active:
             return
         self._desktop_active = False
+        self._screen_timer.stop()
+        self._target_screen = self._screen_key = None
+        self._toggle_camera_overlay(self.desktop_bar.camera.isChecked())
         self.runtime.preview_visible = True
         if self.runtime.state in ("controlling", "paused"):
             self.runtime.set_control_enabled(False)
+        self.runtime.set_desktop_rect(None)
         self.desktop_bar.hide()
         if self.isMinimized() and not self._closing:
             self.setWindowState(self.windowState() & ~Qt.WindowState.WindowMinimized)
@@ -666,6 +741,8 @@ class MainWindow(QMainWindow):
         if self._desktop_active:
             if state in {"controlling", "paused"}:
                 self.desktop_bar.set_paused(state == "paused")
+                self.camera_overlay.paused = state == "paused"
+                self.camera_overlay.update()
             else:
                 self._return_to_console()
         self.status_badge.setText(STATE_LABELS.get(state, state))
@@ -719,6 +796,7 @@ class MainWindow(QMainWindow):
 
     def _on_result(self, result):
         name = GESTURE_LABELS.get(result.gesture, {
+            "pinch_idle": "捏合 · 请先伸食指定位再捏合",
             "none": "等待手势", "pinch": "捏合保持", "scroll_ready": "准备滚动",
             "rest": "已取消 · 休息", "fist": "休息 · 握拳", "open": "休息 · 张掌",
             "middle_scroll": "休息 · 单中指",
@@ -735,6 +813,14 @@ class MainWindow(QMainWindow):
             "combo_palms": "双掌就绪",
             "combo_fists": "双拳就绪",
         }.get(result.gesture, "识别中"))
+        if result.gesture == "rest" and result.posture == "fist":
+            name = "握拳 · 暂停捏合"
+        if result.gesture == "pinch":
+            name = {"approach": "两指靠近 · 已锁定光标",
+                    "candidate": "捏合待确认 · 请松开",
+                    "ready": "拖拽就绪 · 移动整只手",
+                    "release": "正在松开 · 确认中",
+                    "closed": "已捏合 · 松开单击"}.get(result.pinch_phase, name)
         if result.gesture == "open" and not self.settings.advanced_gestures:
             name = "休息 · 张掌（扩展手势已关闭）"
         # Discrete events survive UI frame coalescing even when the latest
@@ -763,6 +849,8 @@ class MainWindow(QMainWindow):
         self.progress.setValue(int(max(0, min(1, result.progress)) * 100))
         ratio = getattr(result, "pinch_ratio", None)
         close, open_ = self.settings.pinch_close, self.settings.pinch_open
+        if self._desktop_active and self.camera_overlay.isVisible():
+            self.camera_overlay.feedback(result, name, close, open_)
         if combined:
             self.pinch_label.setText({
                 "combo_palms": "双掌分开、靠近，或同时握拳",
@@ -773,8 +861,12 @@ class MainWindow(QMainWindow):
                 "custom_timeout": "请从第一步重新开始",
                 "custom_cooldown": "等待触发间隔结束后再做一次",
             }.get(shortcut_name, "已识别 · 保持同一姿势不会重复触发"))
+        elif result.gesture == "drag":
+            self.pinch_label.setText("手掌控制拖动 · 伸直食指放下")
         elif ratio is None:
             self.pinch_label.setText(f"捏合比例 —　阈值 {close:.2f} / {open_:.2f}")
+        elif result.posture == "fist" and result.gesture not in {"pinch", "drag"}:
+            self.pinch_label.setText(f"握拳 · 指尖间距 {ratio:.2f}　不触发捏合")
         else:
             zone = "闭合" if ratio < close else ("张开" if ratio > open_ else "缓冲带")
             self.pinch_label.setText(f"捏合 {ratio:.2f} · {zone}　阈值 {close:.2f} / {open_:.2f}")
@@ -805,6 +897,7 @@ class MainWindow(QMainWindow):
                     self._on_action("预览 · " + description)
 
     def _on_metrics(self, metrics):
+        self.camera_overlay.wrist_low = metrics.get("wrist_low", False)
         gestures = metrics.get("hand_gestures", {})
         active = metrics.get("handedness")
         count = metrics.get("hand_count", len(gestures))
@@ -861,6 +954,8 @@ class MainWindow(QMainWindow):
         self.setting_skeleton.setChecked(values.show_skeleton)
         self.setting_audio.setChecked(values.audio_feedback)
         self.setting_fast_tap.setChecked(values.fast_tap)
+        self.setting_adaptive.setChecked(values.adaptive_pointer)
+        self.setting_single.setChecked(values.single_hand_speedup)
         self.setting_advanced.setChecked(values.advanced_gestures)
         self.setting_combo.setChecked(values.combo_enabled)
         self.hand_combo.setCurrentIndex(max(0, self.hand_combo.findData(values.dominant_hand)))
@@ -991,6 +1086,8 @@ class MainWindow(QMainWindow):
         self.draft.show_skeleton = self.setting_skeleton.isChecked()
         self.draft.audio_feedback = self.setting_audio.isChecked()
         self.draft.fast_tap = self.setting_fast_tap.isChecked()
+        self.draft.adaptive_pointer = self.setting_adaptive.isChecked()
+        self.draft.single_hand_speedup = self.setting_single.isChecked()
         self.draft.advanced_gestures = self.setting_advanced.isChecked()
         self.draft.combo_enabled = self.setting_combo.isChecked()
         self.draft.dominant_hand = self.hand_combo.currentData()

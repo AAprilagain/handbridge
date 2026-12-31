@@ -14,10 +14,11 @@ from dataclasses import dataclass, field, fields, replace
 
 from PySide6.QtCore import QObject, Qt, QTimer, Signal, Slot
 
-from .actions import ActionExecutor
+from .actions import ActionExecutor, WindowsBackend
 from .capture import ProcessCamera
 from .combinations import CombinationRecognizer
 from .custom_combos import CustomCombos
+from .dpi import fit_movement_rect
 from .models import HandFrame, HandSample
 from .profiles import COMBO_LABELS, ProfileResolver
 from .recognition import GestureConfig, GestureRecognizer
@@ -25,6 +26,20 @@ from .recording import LandmarkRecorder, read_frames
 from .tracking import HandTracker, draw_hands
 
 log = logging.getLogger(__name__)
+
+
+def _hand_limit(settings, target):
+    """MediaPipe can skip palm detection once all requested hands are tracked."""
+    if target is None or not settings.single_hand_speedup or settings.dominant_hand != "Any":
+        return 2
+    # Preserve every active binding, including quick foreground profile changes.
+    if settings.combo_enabled:
+        for mapping in settings.profiles.values():
+            if any(mapping.get(k, "do_nothing") != "do_nothing" for k in COMBO_LABELS):
+                return 2
+            if any(rule["enabled"] for rule in mapping.get("custom_combos", ())):
+                return 2
+    return 1
 
 
 class _HandGestures:
@@ -104,6 +119,7 @@ class _Session:
     ready: bool = False
     error: str = ""
     frame: object = None
+    thumbnail: object = None
     result: object = None
     discrete: deque = field(default_factory=deque)
     metrics: dict = field(default_factory=dict)
@@ -131,6 +147,7 @@ def active_window_title():
 class GestureRuntime(QObject):
     _preview_available = Signal()
     frame_ready = Signal(object)
+    thumbnail_ready = Signal(object)
     status_changed = Signal(str)
     result_ready = Signal(object)
     metrics_changed = Signal(dict)
@@ -152,6 +169,8 @@ class GestureRuntime(QObject):
         self._revision = 0
         self._control = False
         self.preview_visible = True
+        self.thumbnail_visible = False
+        self._desktop_rect = None
         self._executor = executor if executor is not None else ActionExecutor()
         self._capture_factory = capture_factory
         self._tracker_factory = tracker_factory
@@ -213,6 +232,18 @@ class GestureRuntime(QObject):
             self._release()
             if self._session and self.state in ("preview", "controlling", "paused"):
                 self._set_state("paused")
+
+    def set_desktop_rect(self, rect):
+        """Switch monitors atomically and discard pending gestures in the old coordinates."""
+        with self._gate:
+            if rect == self._desktop_rect:
+                return
+            self._release()
+            self._desktop_rect = rect
+            self._revision += 1
+            backend = getattr(self._executor, "backend", None)
+            if isinstance(backend, WindowsBackend):
+                backend.screen_rect = rect
 
     def set_control_enabled(self, enabled):
         with self._gate:
@@ -348,11 +379,18 @@ class GestureRuntime(QObject):
         try:
             import cv2
 
-            settings, revision, config = self._configuration()
-            recognizer = _HandGestures(config, settings.profiles)
-            cap = (self._capture_factory or ProcessCamera)(settings.camera_index)
+            settings, revision, _ = self._configuration()
+            if self._capture_factory is None:
+                cap = ProcessCamera(settings.camera_index, cancel=session.stop)
+            else:
+                cap = self._capture_factory(settings.camera_index)
+            if session.stop.is_set():
+                return
             if not cap.isOpened():
-                raise RuntimeError("无法打开摄像头，请检查设备索引、占用情况和系统权限。")
+                detail = getattr(cap, "open_error", "")
+                reason = f"（{detail}）" if detail else ""
+                raise RuntimeError(f"无法打开摄像头 {settings.camera_index + 1}{reason}，"
+                                   "请检查设备编号、占用情况和系统权限。")
             tracker = (self._tracker_factory or HandTracker)(
                 backend=settings.tracker_backend, dominant_hand=settings.dominant_hand
             )
@@ -366,6 +404,8 @@ class GestureRuntime(QObject):
             session.capture_thread.start()
             last_frame = 0
             last_profile_check = 0.0
+            next_thumbnail = 0.0
+            frame_size = None
             title = ""
             processed = deque(maxlen=90)
             latencies = deque(maxlen=90)
@@ -397,14 +437,29 @@ class GestureRuntime(QObject):
                                 self._set_state("paused")
                                 session.actions.append("画面停滞，已自动暂停控制")
                     continue
-                changed = self._configuration(revision)
+                size = frame.shape[1], frame.shape[0]
+                with self._gate:
+                    changed = self._configuration(revision if size == frame_size else None)
+                    target = self._desktop_rect
                 if changed is not None:
+                    if frame_size is not None and size != frame_size:
+                        self._release()
+                    frame_size = size
                     settings, revision, config = changed
+                    if target is not None:
+                        config.edge_assist = True
+                        config.screen_aspect = max(1, target[2]) / max(1, target[3])
+                        config.movement_rect = fit_movement_rect(
+                            settings.movement_rect, frame_size, target[2:])
                     recognizer = _HandGestures(config, settings.profiles)
                     tracker.dominant_hand = settings.dominant_hand
                     tracker.mirrored = settings.mirror
-                # Desktop mode still publishes gestures and metrics, but has
-                # no video surface to draw or copy frames for.
+                    if hasattr(tracker, "set_hand_limit") and tracker.set_hand_limit(
+                            _hand_limit(settings, target)):
+                        # The graph rebuild can outlast a camera frame. Process
+                        # the latest image instead of sending a stale action.
+                        continue
+                # The minimized dashboard never needs a full-resolution image.
                 render = self.preview_visible
                 if settings.mirror:
                     frame = cv2.flip(frame, 1)
@@ -427,8 +482,19 @@ class GestureRuntime(QObject):
                     self.recent_ratios.append(result.pinch_ratio)
                 now = time.perf_counter()
                 self._dispatch(session, revision, result, profile, timestamp)
+                thumbnail = None
                 if render and settings.show_skeleton:
-                    draw_hands(frame, hands, settings.movement_rect)
+                    draw_hands(frame, hands, config.movement_rect)
+                elif not render and self.thumbnail_visible and now >= next_thumbnail:
+                    # Downsample only after dispatch. Avoid a second camera or
+                    # inference pass, and never queue video behind slow paints.
+                    next_thumbnail = now + 1 / 24
+                    height, width = frame.shape[:2]
+                    scale = min(1., 480 / width, 360 / height)
+                    size = max(1, round(width * scale)), max(1, round(height * scale))
+                    thumbnail = cv2.resize(frame, size, interpolation=cv2.INTER_LINEAR)
+                    draw_hands(thumbnail, hands, config.movement_rect, cursor=result.cursor,
+                               skeleton=settings.show_skeleton, show_margin=target is not None)
                 processed.append(now)
                 latencies.append((now - timestamp) * 1000)
                 span = processed[-1] - processed[0]
@@ -436,13 +502,15 @@ class GestureRuntime(QObject):
                     "fps": (len(processed) - 1) / span if span > 0 else 0.0,
                     "latency_ms": latencies[-1],
                     "p95_ms": sorted(latencies)[int((len(latencies) - 1) * .95)],
+                    "wrist_low": bool(hands.primary.landmarks and hands.primary.landmarks[0].y > .91),
                     **hand_metrics,
                     "replay": False,
                 }
                 with self._gate:
                     if self._recorder:
                         self._recorder.write(hands.primary, result, hands.others)
-                self._publish(session, frame if render else None, result, metrics, (profile, title))
+                self._publish(session, frame if render else None, result, metrics, (profile, title),
+                              thumbnail=thumbnail)
         except Exception as exc:
             log.exception("gesture_session_failed")
             session.error = str(exc)
@@ -488,11 +556,13 @@ class GestureRuntime(QObject):
                         label = f"{event.data['name']} → {label}"
                     session.actions.append(label)
 
-    def _publish(self, session, frame, result, metrics, profile):
+    def _publish(self, session, frame, result, metrics, profile, *, thumbnail=None):
         with self._gate:
             notify = session.result is None
             session.ready = True
             session.frame = frame
+            if thumbnail is not None:
+                session.thumbnail = thumbnail
             session.result = result
             session.discrete.extend(event for event in result.events
                                     if event.name not in ("move", "drag"))
@@ -550,6 +620,7 @@ class GestureRuntime(QObject):
                 session.frame, session.result, session.metrics, session.profile
             )
             session.frame = session.result = session.profile = None
+            thumbnail, session.thumbnail = session.thumbnail, None
             actions = list(session.actions)
             session.actions.clear()
             discrete = list(session.discrete)
@@ -569,6 +640,8 @@ class GestureRuntime(QObject):
                 self._set_state("error" if session.error else "stopped")
         if frame is not None:
             self.frame_ready.emit(frame)
+        if thumbnail is not None and self.thumbnail_visible:
+            self.thumbnail_ready.emit(thumbnail)
         if profile:
             self.profile_changed.emit(*profile)
         if result is not None:

@@ -2,11 +2,16 @@
 
 import multiprocessing
 import queue
+import sys
+import threading
 import time
+from types import SimpleNamespace
+from unittest.mock import Mock
 
 import numpy as np
 import pytest
 
+from handbridge import capture
 from handbridge.capture import ProcessCamera, _FrameMailbox
 
 
@@ -25,6 +30,16 @@ def blocked_camera(index, frames, ready, stopped):
 
 def never_opens(index, frames, ready, stopped):
     time.sleep(30)
+
+
+def rejects_camera(index, frames, ready, stopped):
+    frames.put((.5, [[-1]]))
+    ready.send(False)
+    ready.close()
+
+
+def exits_early(index, frames, ready, stopped):
+    ready.close()
 
 
 def stream_frames(index, frames, ready, stopped):
@@ -92,3 +107,115 @@ def test_blocked_camera_open_is_bounded_and_child_is_reaped():
     camera = ProcessCamera(0, _target=never_opens, open_timeout=.1)
     assert not camera.isOpened()
     assert not camera._process.is_alive()
+    assert "超时" in camera.open_error
+
+
+@pytest.mark.parametrize("platform,override,expected", [
+    ("win32", None, "0"), ("win32", "1", "1"), ("linux", None, None),
+])
+def test_camera_backend_selection_and_first_frame_handshake(monkeypatch, platform, override, expected):
+    key = "OPENCV_VIDEOIO_MSMF_ENABLE_HW_TRANSFORMS"
+    env = {} if override is None else {key: override}
+    monkeypatch.setattr(capture, "os", SimpleNamespace(environ=env))
+    monkeypatch.setattr(capture, "sys", SimpleNamespace(platform=platform))
+    driver = Mock()
+    driver.isOpened.return_value = True
+    cv = SimpleNamespace(VideoCapture=Mock(return_value=driver), CAP_MSMF=1, CAP_DSHOW=2)
+    monkeypatch.setitem(sys.modules, "cv2", cv)
+    targets = capture._camera_targets()
+    assert [name for name, _ in targets] == (["MSMF", "DSHOW"] if platform == "win32" else ["AUTO"])
+    for name, target in targets:
+        image = np.zeros((4, 4, 3), dtype=np.uint8)
+        frames, ready, stop = Mock(), Mock(), Mock()
+        stop.is_set.return_value = False
+
+        def put(item):
+            assert item[1] is image
+            ready.send.assert_not_called()
+            stop.is_set.return_value = True
+
+        frames.put.side_effect = put
+        driver.reset_mock()
+        driver.read.side_effect = [(False, None), (True, None), (True, np.empty(0)), (True, image)]
+        target(3, frames, ready, stop)
+        args = (3,) if name == "AUTO" else (3, getattr(cv, "CAP_" + name))
+        cv.VideoCapture.assert_called_with(*args)
+        assert env.get(key) == expected
+        ready.send.assert_called_once_with(True)
+        driver.release.assert_called_once_with()
+        assert driver.read.call_count == 4
+
+
+def test_open_without_image_is_a_startup_failure(monkeypatch):
+    driver = Mock()
+    driver.isOpened.return_value = True
+    driver.read.return_value = (False, None)
+    cv = SimpleNamespace(VideoCapture=Mock(return_value=driver))
+    monkeypatch.setitem(sys.modules, "cv2", cv)
+    frames, ready, stop = Mock(), Mock(), Mock()
+    stop.is_set.return_value = False
+    capture._camera_process(0, frames, ready, stop)
+    ready.send.assert_called_once_with("未收到有效首帧")
+    frames.put.assert_not_called()
+    driver.release.assert_called_once_with()
+
+
+@pytest.mark.parametrize("primary", [rejects_camera, exits_early, never_opens])
+def test_fallback_uses_a_fresh_process_and_mailbox(monkeypatch, primary):
+    targets = (("MSMF", primary), ("DSHOW", cooperative_camera))
+    monkeypatch.setattr(capture, "_camera_targets", lambda: targets)
+    original_wait = capture._wait_for_camera
+    timeouts = []
+
+    def wait(receiving, timeout, cancel):
+        timeouts.append(timeout)
+        if primary is never_opens and len(timeouts) == 1:
+            timeout = .1
+        return original_wait(receiving, timeout, cancel)
+
+    monkeypatch.setattr(capture, "_wait_for_camera", wait)
+    camera = ProcessCamera(4)
+    try:
+        assert timeouts == [15., 5.]
+        assert camera.isOpened() and camera.backend == "DSHOW" and not camera.open_error
+        assert camera.read() == (True, [[4]])
+        assert camera.timestamp == 1.25
+    finally:
+        camera.release()
+    assert not camera._process.is_alive()
+
+
+def test_both_failures_are_reported_and_releasing_twice_is_safe(monkeypatch):
+    targets = (("MSMF", rejects_camera), ("DSHOW", exits_early))
+    monkeypatch.setattr(capture, "_camera_targets", lambda: targets)
+    camera = ProcessCamera(2)
+    assert not camera.isOpened()
+    assert "MSMF 设备未打开" in camera.open_error
+    assert "DSHOW 采集进程提前退出" in camera.open_error
+    camera.release()
+    assert not camera._process.is_alive()
+
+
+def test_cancel_interrupts_blocked_open_without_starting_fallback(monkeypatch):
+    cancel = threading.Event()
+    original_wait = capture._wait_for_camera
+    waits = []
+
+    def wait(receiving, timeout, stop):
+        waits.append(timeout)
+        timer = threading.Timer(.1, cancel.set)
+        timer.start()
+        try:
+            return original_wait(receiving, timeout, stop)
+        finally:
+            timer.cancel()
+
+    targets = (("MSMF", never_opens), ("DSHOW", cooperative_camera))
+    monkeypatch.setattr(capture, "_camera_targets", lambda: targets)
+    monkeypatch.setattr(capture, "_wait_for_camera", wait)
+    before = time.monotonic()
+    camera = ProcessCamera(0, cancel=cancel)
+    assert time.monotonic() - before < 3
+    assert not camera.isOpened() and not camera.open_error
+    assert not camera._process.is_alive()
+    assert waits == [15.]

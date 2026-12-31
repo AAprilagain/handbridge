@@ -128,6 +128,8 @@ def test_migration_keeps_custom_profiles_and_user_scroll_duration():
 
 
 @pytest.mark.parametrize("payload", [{"advanced_gestures": 1, "gesture_rules_version": 2},
+                                      {"adaptive_pointer": "off"},
+                                      {"single_hand_speedup": 0},
                                       {"gesture_rules_version": 3},
                                       {"gesture_rules_version": True}])
 def test_invalid_interaction_settings_are_rejected(payload):

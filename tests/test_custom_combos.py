@@ -127,7 +127,8 @@ def test_custom_rule_does_not_swallow_existing_drag_or_release():
     rec = engine(rule(("open", "pinch")))
     events = []
     for i in range(20):
-        events.extend(rec.process(HandFrame(hand(i / 30, pinch=.8 if not i else .1)))[0].events)
+        sample = hand(i / 30, pinch=.8 if not i else .1, x=.5 + max(0, i - 16) * .01)
+        events.extend(rec.process(HandFrame(sample))[0].events)
     events += run(rec, [(.7, ("open", "pinch")), (.8, ("open", "pinch"))])
     events += rec.process(HandFrame(HandSample(.9, ())))[0].events
     names = [event.name for event in events]

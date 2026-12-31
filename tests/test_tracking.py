@@ -12,6 +12,37 @@ from handbridge.tracking import HandTracker
 
 
 @pytest.mark.parametrize("backend", ["tasks", "legacy"])
+def test_hand_limit_switch_only_rebuilds_on_change_and_closes_graphs(monkeypatch, backend):
+    mp = Mock()
+    monkeypatch.setitem(sys.modules, "mediapipe", mp)
+    if backend == "tasks":
+        factory = mp.tasks.vision.HandLandmarker.create_from_options
+        options, field = mp.tasks.vision.HandLandmarkerOptions, "num_hands"
+    else:
+        factory = options = mp.solutions.hands.Hands
+        field = "max_num_hands"
+    first, single, last = Mock(), Mock(), Mock()
+    factory.side_effect = [first, single, last, RuntimeError("cannot load graph")]
+    tracker = HandTracker(backend)
+    assert not tracker.set_hand_limit(2)
+    assert tracker.set_hand_limit(1)
+    assert tracker.detector is single and options.call_args.kwargs[field] == 1
+    first.close.assert_called_once()
+    assert not tracker.set_hand_limit(1)
+    assert tracker.set_hand_limit(2)
+    assert tracker.detector is last and options.call_args.kwargs[field] == 2
+    single.close.assert_called_once()
+    with pytest.raises(ValueError):
+        tracker.set_hand_limit(3)
+    with pytest.raises(RuntimeError):
+        tracker.set_hand_limit(1)
+    assert tracker.detector is last and tracker.hand_limit == 2
+    last.close.assert_not_called()
+    tracker.close()
+    last.close.assert_called_once()
+
+
+@pytest.mark.parametrize("backend", ["tasks", "legacy"])
 @pytest.mark.parametrize("mirrored", [True, False])
 def test_both_hands_are_labeled_independently_of_mirror_and_control(monkeypatch, backend, mirrored):
     mp = Mock()

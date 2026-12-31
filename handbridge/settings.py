@@ -47,12 +47,15 @@ class AppSettings:
     audio_feedback: bool = True
     fast_tap: bool = True
     profiles: dict = field(default_factory=lambda: deepcopy(DEFAULT_PROFILES))
+    adaptive_pointer: bool = True
+    single_hand_speedup: bool = True
 
     def validate(self) -> AppSettings:
         if type(self.camera_index) is not int or not 0 <= self.camera_index <= 32:
             raise ValueError("摄像头编号必须是 0 至 32 的整数")
         for name in ("mirror", "show_skeleton", "calibrated", "audio_feedback",
-                     "advanced_gestures", "fast_tap", "combo_enabled"):
+                     "advanced_gestures", "fast_tap", "combo_enabled", "adaptive_pointer",
+                     "single_hand_speedup"):
             if type(getattr(self, name)) is not bool:
                 raise ValueError(f"{name} 必须为布尔值")
         if type(self.gesture_rules_version) is not int or self.gesture_rules_version != 2:

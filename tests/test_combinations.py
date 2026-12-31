@@ -70,7 +70,7 @@ def test_sequence_handles_neutral_intermediate_shape_but_expires(frames, expecte
 
 
 def test_drag_release_and_ordinary_pointer_never_disappear_into_a_combo():
-    frames = [HandFrame(hand(i / 30, pinch=.8 if i == 0 else .1),
+    frames = [HandFrame(hand(i / 30, pinch=.8 if i == 0 else .1, x=.5 + max(0, i - 16) * .01),
                         (replace(hand(i / 30, "open"), handedness="Left"),))
               for i in range(21)]
     frames += [pair(.7, "open", "open"), pair(.73), HandFrame(HandSample(.76, ()))]

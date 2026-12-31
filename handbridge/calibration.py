@@ -60,7 +60,7 @@ class CalibrationWizard(QWizard):
 
         page = RegionPage(self._rect_valid)
         page.setTitle("02  设置舒适的手部活动区域")
-        page.setSubTitle("活动区域内的移动映射到整个屏幕；较小区域需要更少的手臂移动。")
+        page.setSubTitle("绿框对应屏幕，虚线外框留出余量。食指到绿框底边时就能碰到任务栏，手腕留在画面里。")
         form = QFormLayout(page)
         self.rect_fields = []
         for label, value in zip(("左边界", "上边界", "右边界", "下边界"), settings.movement_rect):
@@ -82,7 +82,7 @@ class CalibrationWizard(QWizard):
 
         page = QWizardPage()
         page.setTitle("03  试试移动与捏合")
-        page.setSubTitle("先伸食指定位，再捏合单击或长按拖拽。伸出食指与中指可滚动；张掌或握拳休息。")
+        page.setSubTitle("伸食指定位，短捏后松开可单击。捏住等拖拽就绪再移手，拖动中可以握拳，伸直食指放下。伸出食指与中指可滚动。")
         layout = QVBoxLayout(page)
         self.gesture_label = QLabel("等待识别手部…")
         self.gesture_label.setObjectName("gesture")

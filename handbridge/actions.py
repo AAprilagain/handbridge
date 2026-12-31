@@ -128,6 +128,7 @@ class WindowsBackend:
         self._user32 = None
         self._api = None
         self._last: tuple[int, int] | None = None
+        self.screen_rect: tuple[int, int, int, int] | None = None
 
     def _win(self):
         if self._user32 is None:
@@ -153,8 +154,8 @@ class WindowsBackend:
         self._win().mouse_event(flag, 0, 0, data, None)
 
     def move(self, x: float, y: float) -> None:
-        # One pixel of margin keeps the pointer away from a fail-safe corner.
-        point = to_pixels(x, y, margin=1)
+        # Explicit monitor mapping includes the outermost row and column.
+        point = to_pixels(x, y, self.screen_rect, margin=int(self.screen_rect is None))
         if point == self._last and self._cursor_point() == point:
             return
         self._last = point

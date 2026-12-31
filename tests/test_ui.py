@@ -18,6 +18,7 @@ from handbridge.ui import MainWindow
 
 class FakeRuntime(QObject):
     frame_ready = Signal(object)
+    thumbnail_ready = Signal(object)
     status_changed = Signal(str)
     result_ready = Signal(object)
     metrics_changed = Signal(dict)
@@ -50,6 +51,9 @@ class FakeRuntime(QObject):
         self.calls.append(("control", value))
         if self.state in {"preview", "paused", "controlling"}:
             self.set_state("controlling" if value else "preview")
+
+    def set_desktop_rect(self, rect):
+        self.desktop_rect = rect
 
     def pause(self):
         self.set_state("paused")
@@ -125,6 +129,19 @@ def test_response_defaults_and_custom_confirmation_settings_are_saved(window):
     saved = window.store.load()
     assert not saved.fast_tap and not window.runtime.applied.fast_tap
     assert (saved.scroll_hold, saved.drag_hold) == (.20, .65)
+
+
+def test_pointer_algorithm_and_single_hand_speedup_can_be_disabled_separately(window):
+    assert window.setting_adaptive.isChecked() and window.setting_single.isChecked()
+    window.setting_adaptive.setChecked(False)
+    assert window._save()
+    assert not window.store.load().adaptive_pointer
+    assert window.runtime.applied.single_hand_speedup
+    window.setting_adaptive.setChecked(True)
+    window.setting_single.setChecked(False)
+    assert window._save()
+    assert window.runtime.applied.adaptive_pointer
+    assert not window.store.load().single_hand_speedup
 
 
 def test_dashboard_distinguishes_control_hand_and_resets_missing_side(window):
@@ -260,6 +277,42 @@ def test_custom_editor_validation_and_coalesced_feedback(window):
     assert ("control", True) not in window.runtime.calls
 
 
+@pytest.mark.parametrize("phase,label,hint", [
+    ("approach", "两指靠近", "继续捏合"),
+    ("candidate", "捏合待确认", "松开两指"),
+    ("closed", "已捏合", "松开单击"),
+    ("ready", "拖拽就绪", "移动整只手"),
+    ("release", "正在松开", "保持两指分开"),
+])
+def test_pinch_phase_feedback_matches_desktop_preview(window, phase, label, hint):
+    result = RecognitionResult([], "pinch", posture="neutral", pinch_ratio=.18, pinch_phase=phase)
+    window._on_result(result)
+    assert label in window.gesture_label.text()
+    mini = window.camera_overlay
+    mini.feedback(result, window.gesture_label.text(), .22, .38)
+    assert hint in mini.hint
+    if phase == "ready":
+        assert mini.progress == 1.
+
+
+def test_fist_during_drag_keeps_the_hold_and_release_instructions_visible(window):
+    result = RecognitionResult([], "drag", 1., "fist", (.5, .5), .71, pinch_phase="closed")
+    window._on_result(result)
+    assert "拖拽" in window.gesture_label.text()
+    assert "伸直食指" in window.pinch_label.text()
+    mini = window.camera_overlay
+    mini.feedback(result, window.gesture_label.text(), .22, .38)
+    assert "握拳" in mini.hint and "伸直食指" in mini.hint and mini.progress == 1.
+
+
+def test_close_fingertips_in_a_fist_do_not_show_a_pinch_confirmation(window):
+    window._on_result(RecognitionResult([], "fist", posture="fist", pinch_ratio=.09))
+    assert "握拳" in window.gesture_label.text()
+    assert "不触发捏合" in window.pinch_label.text()
+    window._on_result(RecognitionResult([], "pinch_idle", posture="pinch", pinch_ratio=.09))
+    assert "先伸食指定位" in window.gesture_label.text()
+
+
 def test_swipe_readiness_feedback_is_distinct_from_disabled_rest(window):
     window._on_result(RecognitionResult([], "open", posture="open"))
     assert "扩展手势已关闭" in window.gesture_label.text()
@@ -338,18 +391,32 @@ def test_one_click_waits_for_live_frame_and_bar_does_not_take_focus(window):
     assert bar.windowFlags() & Qt.WindowType.WindowDoesNotAcceptFocus
     assert bar.testAttribute(Qt.WidgetAttribute.WA_ShowWithoutActivating)
     assert not window.runtime.preview_visible
+    mini = window.camera_overlay
+    assert mini.isVisible() and window.runtime.thumbnail_visible
+    assert mini.windowFlags() & Qt.WindowType.WindowTransparentForInput
+    assert mini.windowFlags() & Qt.WindowType.WindowDoesNotAcceptFocus
+    start = mini.pos()
+    bar.swap.click()
+    assert mini.pos() != start
+    bar.camera.click()
+    assert not mini.isVisible() and not window.runtime.thumbnail_visible
+    assert window.runtime.state == "controlling"
+    bar.camera.click()
+    assert mini.isVisible() and window.runtime.thumbnail_visible
     window.runtime.profile_changed.emit("browser", "阅读 - Edge")
     window.runtime.result_ready.emit(RecognitionResult([], "move"))
     assert "网页浏览器" in bar.detail.text() and "食指移动" in bar.detail.text()
     window.pause_control()
     assert window.runtime.state == "paused"
     assert bar.pause.text() == "继续" and "已暂停" in bar.title.text()
+    assert mini.isVisible() and mini.paused
     bar.pause.click()
     assert window.runtime.state == "controlling"
     bar.pause.click()
     assert window.runtime.state == "paused"
     bar.back.click()
     assert window.runtime.state == "preview" and not bar.isVisible()
+    assert not mini.isVisible() and not window.runtime.thumbnail_visible
     assert not window.isMinimized() and window.runtime.preview_visible
     assert window.runtime.calls.count("start") == 1
 
@@ -395,6 +462,7 @@ def test_dashboard_recovery_is_disarmed(window, method):
     QApplication.processEvents()
     assert not window.desktop_bar.isVisible() and not window.isMinimized()
     assert window.runtime.preview_visible and window.runtime.state != "controlling"
+    assert not window.camera_overlay.isVisible()
 
 
 def test_preview_action_feedback_never_arms_or_calls_input(window):

@@ -3,6 +3,7 @@
 from dataclasses import replace
 from pathlib import Path
 
+from .dpi import motion_guide
 from .models import HandFrame, HandSample, Landmark
 
 MODEL_PATH = Path(__file__).parent / "assets" / "hand_landmarker.task"
@@ -24,24 +25,38 @@ class HandTracker:
         self.mirrored = mirrored
         self._active_side = None
         self._last_ms = -1
-        self.detector = self._create_detector()
+        self.hand_limit = 2
+        self.detector = self._create_detector(self.hand_limit)
 
-    def _create_detector(self):
+    def set_hand_limit(self, limit: int) -> bool:
+        """Change the video graph on its worker thread, keeping the camera open."""
+        if limit not in (1, 2):
+            raise ValueError("手部检测数量必须为 1 或 2")
+        if self.hand_limit == limit:
+            return False
+        replacement = self._create_detector(limit)
+        old, self.detector = self.detector, replacement
+        self.hand_limit = limit
+        old.close()
+        return True
+
+    def _create_detector(self, limit):
         mp = self.mp
         if self.backend == "legacy":
             if not hasattr(mp, "solutions"):
                 raise RuntimeError("此 MediaPipe 版本不提供旧接口，请选择 Tasks 检测器。")
             return mp.solutions.hands.Hands(
-                max_num_hands=2, min_detection_confidence=.65, min_tracking_confidence=.5
+                max_num_hands=limit, min_detection_confidence=.65, min_tracking_confidence=.5
             )
         if not self._model_path.is_file():
             raise RuntimeError("缺少手部模型，请先运行 python scripts/fetch_model.py。")
         vision = mp.tasks.vision
         return vision.HandLandmarker.create_from_options(
             vision.HandLandmarkerOptions(
-                base_options=mp.tasks.BaseOptions(model_asset_path=str(self._model_path)),
+                # MediaPipe's native Windows loader can fail on non-ASCII paths.
+                base_options=mp.tasks.BaseOptions(model_asset_buffer=self._model_path.read_bytes()),
                 running_mode=vision.RunningMode.VIDEO,
-                num_hands=2,
+                num_hands=limit,
                 min_hand_detection_confidence=.65,
                 min_hand_presence_confidence=.5,
                 min_tracking_confidence=.5,
@@ -116,8 +131,12 @@ def draw_sample(frame, sample, movement_rect=None):
     height, width = frame.shape[:2]
     if movement_rect:
         x0, y0, x1, y1 = movement_rect
-        cv2.rectangle(frame, (int(x0 * width), int(y0 * height)),
-                      (int(x1 * width), int(y1 * height)), (110, 100, 58), 1)
+        a, b = round(x0 * width), round(y0 * height)
+        c, d = round(x1 * width), round(y1 * height)
+        cv2.rectangle(frame, (a, b), (c, d), (33, 46, 40), 3)
+        cv2.rectangle(frame, (a, b), (c, d), (184, 239, 101), 1)
+        for corner in ((a, b), (a, d), (c, b), (c, d)):
+            cv2.circle(frame, corner, 3, (184, 239, 101), -1, cv2.LINE_AA)
     color = HAND_COLORS.get(sample.handedness, (190, 190, 190))
     points = [(int(p.x * width), int(p.y * height)) for p in sample.landmarks]
     for a, b in HAND_CONNECTIONS:
@@ -135,7 +154,36 @@ def draw_sample(frame, sample, movement_rect=None):
     return frame
 
 
-def draw_hands(frame, hands, movement_rect):
-    draw_sample(frame, hands.primary, movement_rect)
-    for hand in hands.others:
-        draw_sample(frame, hand)
+def _draw_motion_guide(frame, movement_rect):
+    """Show the overshoot area separately from the solid screen boundary."""
+    import cv2
+
+    h, w = frame.shape[:2]
+    left, top, right, bottom = motion_guide(movement_rect)
+    x0, x1 = round(left * (w - 1)), round(right * (w - 1))
+    y0, y1 = round(top * (h - 1)), round(bottom * (h - 1))
+    for color, thickness in (((45, 32, 20), 3), ((255, 221, 139), 1)):
+        for y in (y0, y1):
+            for x in range(x0, x1, 13):
+                cv2.line(frame, (x, y), (min(x + 6, x1), y), color, thickness)
+        for x in (x0, x1):
+            for y in range(y0, y1, 13):
+                cv2.line(frame, (x, y), (x, min(y + 6, y1)), color, thickness)
+
+
+def draw_hands(frame, hands, movement_rect, *, cursor=None, skeleton=True, show_margin=False):
+    if show_margin:
+        _draw_motion_guide(frame, movement_rect)
+    draw_sample(frame, hands.primary if skeleton else HandSample(0., ()), movement_rect)
+    if skeleton:
+        for hand in hands.others:
+            draw_sample(frame, hand)
+    if cursor is not None and hands.primary.landmarks:
+        import cv2
+
+        left, top, right, bottom = movement_rect
+        h, w = frame.shape[:2]
+        point = (round((left + (right - left) * cursor[0]) * w),
+                 round((top + (bottom - top) * cursor[1]) * h))
+        cv2.circle(frame, point, 8, (23, 28, 35), 4, cv2.LINE_AA)
+        cv2.circle(frame, point, 8, (55, 223, 255), 2, cv2.LINE_AA)

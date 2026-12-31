@@ -48,3 +48,4 @@ class RecognitionResult:
     # users can see "why it did not click" instead of guessing.
     pinch_ratio: float | None = None
     combo_hint: str = ""
+    pinch_phase: str = ""
