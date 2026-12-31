@@ -13,6 +13,8 @@ from copy import deepcopy
 from pathlib import Path
 from typing import TYPE_CHECKING
 
+from .seals import SEAL_LABELS
+
 if TYPE_CHECKING:
     from .settings import AppSettings
 
@@ -24,6 +26,8 @@ PROFILE_LABELS = {
     "bilibili": "哔哩哔哩 / 视频",
     "WPS": "WPS / 演示文稿",
 }
+
+EFFECT_LABELS = {"combo_heart": "双手比心", **SEAL_LABELS}
 
 COMBO_GROUPS = {
     "同时": {
@@ -38,6 +42,7 @@ COMBO_GROUPS = {
         "combo_open": "双手握拳 → 双手张掌",
         "combo_close": "双手张掌 → 双手握拳",
     },
+    "特效": EFFECT_LABELS,
 }
 COMBO_LABELS = {key: label for group in COMBO_GROUPS.values() for key, label in group.items()}
 
@@ -213,6 +218,10 @@ def validate_custom_combos(rules):
 
 
 def action_for_event(event, profile):
+    # The executor always releases held input on drag_end. Only a deliberate
+    # release may also invoke the user's drop binding.
+    if event.name == "drag_end" and event.data.get("cancelled"):
+        return "do_nothing"
     if event.name == "custom_combo":
         # The event identifies the rule. Only the active profile supplies keys.
         for rule in profile.get("custom_combos", ()):

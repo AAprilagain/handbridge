@@ -16,8 +16,8 @@ from PySide6.QtCore import QObject, Qt, QTimer, Signal, Slot
 
 from .actions import ActionExecutor, WindowsBackend
 from .capture import ProcessCamera
-from .combinations import CombinationRecognizer
-from .custom_combos import CustomCombos
+from .combinations import EGG_LABELS
+from .custom_combos import ComboCoordinator
 from .dpi import fit_movement_rect
 from .models import HandFrame, HandSample
 from .profiles import COMBO_LABELS, ProfileResolver
@@ -47,22 +47,20 @@ class _HandGestures:
 
     def __init__(self, config, profiles=None):
         self.config = config
-        self.profiles = profiles or {}
-        self.custom = None
         self.primary = GestureRecognizer(config)
         self.side = None
         self.observers = {}
-        self.profile = None
-        self.combos = (CombinationRecognizer(config.combo_hold, config.combo_distance)
-                       if config.combo_enabled else None)
+        self.combos = ComboCoordinator(config, profiles or {}) if config.combo_enabled else None
 
     def process(self, hands: HandFrame, profile="default"):
-        if self.combos and self.profile != profile:
-            self.combos.reset()
-            self.profile = profile
-            rules = self.profiles.get(profile, {}).get("custom_combos", ())
-            self.custom = CustomCombos(rules, self.config.pinch_close) if rules else None
         sample = hands.primary
+        # Replay files and external trackers can bypass HandTracker._select.
+        # Treat conflicting labels as loss, including release of a held drag.
+        visible = hands.visible
+        if len(visible) > 1 and (len(visible) != 2 or
+                                 {h.handedness for h in visible} != {"Left", "Right"}):
+            sample = HandSample(sample.timestamp, ())
+            hands = HandFrame(sample, tuple(replace(h, handedness="Unknown") for h in visible))
         side = sample.handedness if sample.landmarks else None
         releases = []
         if self.side and side and side != self.side:
@@ -71,6 +69,7 @@ class _HandGestures:
             releases = self.primary.process(HandSample(sample.timestamp, ())).events
             self.primary = GestureRecognizer(self.config)
         self.side = side
+        interacting = self.primary.interacting if side and self.combos and hands.others else False
         result = self.primary.process(sample)
         if releases:
             result = replace(result, events=releases + result.events)
@@ -85,11 +84,8 @@ class _HandGestures:
             observers[key] = observer
             results[key] = observer.process(other)
         self.observers = observers
-        combo = self.custom.process(sample.timestamp, results) if self.custom else None
-        if combo is not None:
-            self.combos.reset()
-        elif self.combos:
-            combo = self.combos.process(hands, results)
+        combo = (self.combos.process(hands, results, profile, result, interacting)
+                 if self.combos else None)
         if combo is not None:
             # A combined gesture owns this frame. Discard single-hand swipe
             # and tap history so it cannot fire as the other hand leaves.
@@ -98,8 +94,11 @@ class _HandGestures:
                 observer.reset()
             result = combo
         gestures = {key: r.posture if combo is not None else r.gesture for key, r in results.items()}
-        if combo is not None and self.custom and self.custom.pose and combo.gesture.startswith("custom_"):
-            gestures = dict(zip(("Left", "Right"), self.custom.pose))
+        if combo is not None and self.combos.pose:
+            if combo.effect:
+                gestures = dict.fromkeys(("Left", "Right"), combo.effect.removeprefix("combo_"))
+            else:
+                gestures = dict(zip(("Left", "Right"), self.combos.pose))
         count = len(hands.visible)
         return result, {
             "hand_detected": count > 0, "hand_count": count,
@@ -261,9 +260,8 @@ class GestureRuntime(QObject):
         candidate = copy.deepcopy(settings)
         candidate.validate()
         with self._gate:
-            device_change = (candidate.camera_index, candidate.tracker_backend) != (
-                self.settings.camera_index, self.settings.tracker_backend
-            )
+            device_change = any(getattr(candidate, key) != getattr(self.settings, key)
+                                for key in ("camera_index", "tracker_backend", "prefer_directshow"))
             self._control = False
             self._revision += 1
             self._release()
@@ -381,7 +379,8 @@ class GestureRuntime(QObject):
 
             settings, revision, _ = self._configuration()
             if self._capture_factory is None:
-                cap = ProcessCamera(settings.camera_index, cancel=session.stop)
+                cap = ProcessCamera(settings.camera_index, cancel=session.stop,
+                                    prefer_directshow=settings.prefer_directshow)
             else:
                 cap = self._capture_factory(settings.camera_index)
             if session.stop.is_set():
@@ -478,10 +477,12 @@ class GestureRuntime(QObject):
                     last_profile_check = now
                 profile = self._resolver.resolve(settings, title)
                 result, hand_metrics = recognizer.process(hands, profile)
+                if getattr(tracker, "paced_search", False):
+                    tracker.pointer_active = result.gesture == "move"
                 if result.pinch_ratio is not None:
                     self.recent_ratios.append(result.pinch_ratio)
-                now = time.perf_counter()
                 self._dispatch(session, revision, result, profile, timestamp)
+                now = time.perf_counter()
                 thumbnail = None
                 if render and settings.show_skeleton:
                     draw_hands(frame, hands, config.movement_rect)
@@ -548,6 +549,8 @@ class GestureRuntime(QObject):
                 return
             profile = self.settings.profiles.get(profile_name, self.settings.profiles["default"])
             for event in result.events:
+                if event.name in EGG_LABELS:
+                    continue
                 label = self._executor.execute(event, profile, profile_name)
                 if event.name not in ("move", "drag") and label:
                     if event.name in COMBO_LABELS:

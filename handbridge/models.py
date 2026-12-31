@@ -49,3 +49,7 @@ class RecognitionResult:
     pinch_ratio: float | None = None
     combo_hint: str = ""
     pinch_phase: str = ""
+    # Several configured sequences may share their first steps.
+    custom_progress: dict[str, float] | None = None
+    # Includes preparation frames. Only a discrete event starts an animation.
+    effect: str = ""

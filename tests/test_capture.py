@@ -146,6 +146,17 @@ def test_camera_backend_selection_and_first_frame_handshake(monkeypatch, platfor
         assert driver.read.call_count == 4
 
 
+@pytest.mark.parametrize("prefer,expected", [(False, "MSMF"), (True, "DSHOW")])
+def test_preferred_backend_is_attempted_first(monkeypatch, prefer, expected):
+    targets = (("MSMF", cooperative_camera), ("DSHOW", cooperative_camera))
+    monkeypatch.setattr(capture, "_camera_targets", lambda: targets)
+    camera = ProcessCamera(2, prefer_directshow=prefer)
+    try:
+        assert camera.isOpened() and camera.backend == expected
+    finally:
+        camera.release()
+
+
 def test_open_without_image_is_a_startup_failure(monkeypatch):
     driver = Mock()
     driver.isOpened.return_value = True

@@ -49,13 +49,15 @@ class AppSettings:
     profiles: dict = field(default_factory=lambda: deepcopy(DEFAULT_PROFILES))
     adaptive_pointer: bool = True
     single_hand_speedup: bool = True
+    prefer_directshow: bool = False
+    show_seal_effects: bool = True
 
     def validate(self) -> AppSettings:
         if type(self.camera_index) is not int or not 0 <= self.camera_index <= 32:
             raise ValueError("摄像头编号必须是 0 至 32 的整数")
         for name in ("mirror", "show_skeleton", "calibrated", "audio_feedback",
                      "advanced_gestures", "fast_tap", "combo_enabled", "adaptive_pointer",
-                     "single_hand_speedup"):
+                     "single_hand_speedup", "prefer_directshow", "show_seal_effects"):
             if type(getattr(self, name)) is not bool:
                 raise ValueError(f"{name} 必须为布尔值")
         if type(self.gesture_rules_version) is not int or self.gesture_rules_version != 2:
@@ -85,8 +87,9 @@ class AppSettings:
             raise ValueError("惯用手必须是 Any、Left 或 Right")
         if not isinstance(self.profile_mode, str) or self.profile_mode not in {"auto", "locked"}:
             raise ValueError("方案模式必须是 auto 或 locked")
-        if not isinstance(self.tracker_backend, str) or self.tracker_backend not in {"tasks", "legacy"}:
-            raise ValueError("追踪后端必须是 tasks 或 legacy")
+        if (not isinstance(self.tracker_backend, str)
+                or self.tracker_backend not in {"tasks", "lite", "fast", "legacy"}):
+            raise ValueError("追踪后端必须是 tasks、lite、fast 或 legacy")
         self.profiles = validate_profiles(self.profiles)
         if not isinstance(self.locked_profile, str) or self.locked_profile not in self.profiles:
             raise ValueError("锁定的方案不存在")

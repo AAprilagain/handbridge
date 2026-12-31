@@ -5,8 +5,8 @@ set "PYTHONUTF8=1"
 set "PYTHONNOUSERSITE=1"
 set "MPLCONFIGDIR=%CD%\artifacts\mpl-cache"
 if /i "%CONDA_DEFAULT_ENV%"=="handbridge" goto launch
-for %%D in ("%USERPROFILE%\anaconda3" "%USERPROFILE%\miniconda3" "%~d0\Users\%USERNAME%\anaconda3" "%~d0\Users\%USERNAME%\miniconda3") do (
-    if exist "%%~D\envs\handbridge\python.exe" (
+for %%D in ("%CONDA_PREFIX%" "%USERPROFILE%\anaconda3" "%USERPROFILE%\miniconda3") do (
+    if not "%%~D"=="" if exist "%%~D\envs\handbridge\python.exe" (
         set "CONDA_PREFIX=%%~D\envs\handbridge"
         goto launch
     )

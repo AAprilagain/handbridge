@@ -158,7 +158,8 @@ def _wait_for_camera(receiving, timeout, cancel):
 class ProcessCamera:
     """The small VideoCapture-compatible surface used by the session's reader."""
 
-    def __init__(self, index, *, _target=None, open_timeout=OPEN_TIMEOUT, cancel=None):
+    def __init__(self, index, *, _target=None, open_timeout=OPEN_TIMEOUT, cancel=None,
+                 prefer_directshow=False):
         context = multiprocessing.get_context("spawn")
         self._opened = False
         self._closed = True
@@ -166,6 +167,8 @@ class ProcessCamera:
         self.backend = None
         self.open_error = ""
         attempts = _camera_targets() if _target is None else (("probe", _target),)
+        if prefer_directshow and _target is None:
+            attempts = sorted(attempts, key=lambda item: item[0] != "DSHOW")
         for number, (name, target) in enumerate(attempts):
             if cancel is not None and cancel.is_set():
                 return

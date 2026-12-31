@@ -16,6 +16,7 @@ def main(argv=None):
     parser = argparse.ArgumentParser(description="HandBridge 手势控制工作台")
     parser.add_argument("--smoke", action="store_true", help="不启用摄像头或桌面输入的界面检查")
     parser.add_argument("--demo", action="store_true", help="回放内置模拟关键点，禁止桌面输入")
+    parser.add_argument("--practice", action="store_true", help="进入练习场并启动摄像头预览")
     parser.add_argument("--replay", type=Path, help="回放本地关键点 JSONL，不发送桌面输入")
     parser.add_argument("--screenshot", type=Path, help="保存主窗口截图")
     parser.add_argument("--exit-after", type=float, help="指定秒数后关闭，用于自动验证")
@@ -62,19 +63,22 @@ def main(argv=None):
             logging.exception("capture_process_smoke=failed")
             return 3
     if args.check_model:
+        backend = "tasks"
         try:
             import numpy as np
 
             from .tracking import HandTracker
 
-            tracker = HandTracker()
-            try:
-                tracker.process(np.zeros((480, 640, 3), dtype=np.uint8), 1.0)
-            finally:
-                tracker.close()
-            logging.info("tasks_model_smoke=passed")
+            blank = np.zeros((480, 640, 3), dtype=np.uint8)
+            for backend in ("tasks", "lite", "fast"):
+                tracker = HandTracker(backend)
+                try:
+                    tracker.process(blank, 1.0)
+                finally:
+                    tracker.close()
+                logging.info("%s_model_smoke=passed threads=%d", backend, tracker.inference_threads)
         except Exception:
-            logging.exception("tasks_model_smoke=failed")
+            logging.exception("%s_model_smoke=failed", backend)
             return 2
     # Qt's Windows plugin sets per-monitor V2 once. Calling the process DPI
     # APIs before this point locks the context and makes Qt report access denied.
@@ -110,6 +114,8 @@ def main(argv=None):
             window.statusBar().showMessage("全局暂停键注册失败，请使用界面或浮条的暂停按钮。")
     else:
         window.shortcut_label.setText("全局暂停键未启用 · 请使用界面暂停")
+    if args.practice:
+        window.open_practice()
     window.show()
     if getattr(store, "last_error", None):
         window.statusBar().showMessage(f"设置未加载，当前使用默认配置：{store.last_error}")
@@ -119,6 +125,8 @@ def main(argv=None):
         window.notice.setText("模拟关键点演示 · 不使用摄像头、不执行桌面输入；真实识别效果需实机验证。")
     if replay_path:
         QTimer.singleShot(100, lambda: window.runtime.start_replay(str(replay_path)))
+    elif args.practice and not args.smoke:
+        QTimer.singleShot(100, window.start_practice_preview)
     if args.screenshot:
         def screenshot():
             args.screenshot.parent.mkdir(parents=True, exist_ok=True)

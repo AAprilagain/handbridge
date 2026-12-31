@@ -99,6 +99,7 @@ class GestureConfig:
     combo_enabled: bool = True
     combo_hold: float = .20
     combo_distance: float = .12
+    show_seal_effects: bool = True
     edge_assist: bool = False
     adaptive_pointer: bool = True
     screen_aspect: float = 1.  # Physical monitor width / height, independent of camera aspect.
@@ -106,6 +107,8 @@ class GestureConfig:
     def __post_init__(self) -> None:
         if type(self.adaptive_pointer) is not bool:
             raise ValueError("adaptive_pointer 必须为布尔值")
+        if type(self.show_seal_effects) is not bool:
+            raise ValueError("show_seal_effects 必须为布尔值")
         if type(self.edge_assist) is not bool:
             raise ValueError("edge_assist 必须为布尔值")
         if type(self.advanced_gestures) is not bool:
@@ -288,6 +291,11 @@ class GestureRecognizer:
         self.config = config or GestureConfig()
         self.reset()
 
+    @property
+    def interacting(self) -> bool:
+        """Do not let a second hand steal an active press or scroll."""
+        return self._drag is not None or self._pinch_since is not None or self._scroll_y is not None
+
     def reset(self) -> None:
         self._last_timestamp: float | None = None
         self._pinch_since: float | None = None
@@ -356,7 +364,7 @@ class GestureRecognizer:
         self._transition_pointer_since: float | None = None
 
     def _lost(self, timestamp: float) -> RecognitionResult:
-        events = [GestureEvent("drag_end", timestamp)] if self._drag is not None else []
+        events = [GestureEvent("drag_end", timestamp, {"cancelled": True})] if self._drag is not None else []
         self.reset()
         self._last_timestamp = timestamp if isfinite(timestamp) else None
         return RecognitionResult(events, "drag_end" if events else "none")
@@ -449,8 +457,12 @@ class GestureRecognizer:
         filtered = self._filter_cursor(raw, dt)
         if (not settling and self.config.adaptive_pointer and self.config.smoothing < 1
                 and self._resume_anchor is None):
-            return self._lead(filtered, timestamp)
+            return self._predict_cursor(raw, filtered, timestamp, dt)
         return filtered
+
+    def _predict_cursor(self, raw, filtered, timestamp, dt):
+        """Use the same motion lead for live, practice and replay."""
+        return self._lead(filtered, timestamp)
 
     def _recent_cursor(self, timestamp: float,
                        points: tuple[Landmark, ...], scale: float) -> tuple[float, float]:
@@ -566,7 +578,12 @@ class GestureRecognizer:
         # Neither unfolding the index nor changing the palm pose to release
         # should alter the final drop position or deliver a second click.
         cursor = self._pinch_cursor
-        events.append(GestureEvent("drag_end", timestamp, {"x": cursor[0], "y": cursor[1]}))
+        data = {"x": cursor[0], "y": cursor[1]}
+        if posture == "open":
+            # Opening the entire palm releases the button, but must not run
+            # a drop shortcut when preparing a two-hand gesture.
+            data["cancelled"] = True
+        events.append(GestureEvent("drag_end", timestamp, data))
         self._debounce_until = timestamp + self.config.release_debounce
         self._end_pinch(timestamp, cursor, points)
         return RecognitionResult(events, "drag_end", posture=posture, cursor=cursor, pinch_ratio=gap)

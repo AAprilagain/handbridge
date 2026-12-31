@@ -21,7 +21,7 @@ class PracticeCanvas(QWidget):
         self.zoom = 100
         self.dragging = False
         self.box = QPointF(0.23, 0.55)
-        self.feedback = "将手移入画面，尝试捏合单击"
+        self.feedback = "伸食指瞄准圆靶，短捏后松开。捏住蓝块再移手可拖动。"
 
     def reset(self):
         self.cursor = None
@@ -63,7 +63,9 @@ class PracticeCanvas(QWidget):
                 if self.dragging:
                     if event_cursor is not None:
                         self.box = QPointF(*event_cursor)
-                    if 0.62 <= self.box.x() <= 0.86 and 0.38 <= self.box.y() <= 0.68:
+                    if event.data.get("cancelled"):
+                        self.feedback = "拖拽已取消，请重新定位"
+                    elif 0.62 <= self.box.x() <= 0.86 and 0.38 <= self.box.y() <= 0.68:
                         self.drops += 1
                         self.feedback = "拖放成功！试试伸出食指与中指，再上下移动手掌"
                     else:

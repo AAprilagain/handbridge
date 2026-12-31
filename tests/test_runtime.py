@@ -17,6 +17,7 @@ from PySide6.QtWidgets import QApplication
 
 from handbridge import runtime as runtime_module
 from handbridge.actions import ActionExecutor, RecordingBackend
+from handbridge.combinations import EGG_LABELS
 from handbridge.models import GestureEvent, HandFrame, HandSample, RecognitionResult
 from handbridge.recognition import GestureConfig
 from handbridge.recording import LandmarkRecorder, read_recording
@@ -81,13 +82,15 @@ class Script:
         self.pending = deque()
         self.lock = threading.Lock()
         self.consumed = 0
+        self.frame_age = None
 
     def queue(self, *names):
         with self.lock:
             self.pending.extend(names)
 
-    def process(self, sample):
+    def process(self, sample, *, frame_age=None):
         with self.lock:
+            self.frame_age = frame_age
             if not self.pending:
                 return RecognitionResult([])
             name = self.pending.popleft()
@@ -218,7 +221,8 @@ def test_stop_during_camera_start_cancels_without_preview_or_error(make_runtime,
     started = threading.Event()
     camera = FakeCapture(opened=False)
 
-    def open_camera(index, *, cancel):
+    def open_camera(index, *, cancel, prefer_directshow):
+        assert not prefer_directshow
         started.set()
         assert cancel.wait(2)
         return camera
@@ -296,6 +300,7 @@ def test_preview_publishes_recognition_without_sending_input(make_runtime):
     harness.start()
     harness.script.queue("drag_start", "click", "swipe_left", "drag_end")
     spin_until(lambda: sum(len(result.events) for result in results) >= 4)
+    assert harness.script.frame_age is None  # Use the same pointer model as replay.
     assert not harness.backend.events
     assert not harness.executor.held_buttons
 
@@ -782,6 +787,29 @@ def test_camera_disconnect_reports_error_and_releases_pressed_input(make_runtime
     assert errors and "连续读取失败" in errors[-1]
 
 
+def test_easter_eggs_reach_preview_without_dispatching_desktop_input(make_runtime, monkeypatch):
+    harness = make_runtime()
+    observed, dispatched = [], []
+    execute = harness.executor.execute
+
+    def record(event, *args):
+        dispatched.append(event.name)
+        return execute(event, *args)
+
+    monkeypatch.setattr(harness.executor, "execute", record)
+    harness.runtime.result_ready.connect(lambda r: observed.extend(e.name for e in r.events))
+    harness.start()
+    harness.runtime.set_control_enabled(True)
+    harness.script.queue(*EGG_LABELS)
+    spin_until(lambda: len(observed) == len(EGG_LABELS))
+    assert observed == list(EGG_LABELS)
+    assert not dispatched and not harness.backend.events
+    harness.script.queue("click")
+    spin_until(lambda: "click" in observed)
+    assert dispatched == ["click"]
+    assert harness.backend.events[-1] == ("click", "left", 1)
+
+
 def test_slow_backend_and_delayed_ui_poll_preserve_all_discrete_events(make_runtime):
     harness = make_runtime(backend=SlowBackend())
     harness.start()
@@ -823,6 +851,7 @@ def test_replay_never_enables_desktop_control(make_runtime, tmp_path):
     assert not harness.runtime._control
     assert harness.runtime.state == "preview"
     spin_until(lambda: bool(finished))
+    assert harness.script.frame_age is None
     assert harness.runtime.state == "stopped"
     assert not harness.backend.events
     assert not harness.captures

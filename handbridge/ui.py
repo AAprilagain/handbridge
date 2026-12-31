@@ -3,9 +3,10 @@
 from copy import deepcopy
 from datetime import datetime
 from pathlib import Path
+from sys import platform
 
-from PySide6.QtCore import QEvent, Qt, QTimer, Signal
-from PySide6.QtGui import QCloseEvent, QGuiApplication, QImage, QPixmap
+from PySide6.QtCore import QDir, QEvent, QSize, Qt, QTimer, Signal
+from PySide6.QtGui import QCloseEvent, QGuiApplication, QIcon, QImage, QPixmap
 from PySide6.QtWidgets import (
     QAbstractItemView,
     QButtonGroup,
@@ -39,17 +40,22 @@ from PySide6.QtWidgets import (
 from . import dpi
 from .actions import compatible_actions
 from .calibration import CalibrationWizard
+from .camera_view import CameraPanel, GestureEffect
+from .combinations import EGG_LABELS
 from .combo_editor import CustomComboPage
 from .desktop import CameraOverlay, DesktopBar
 from .feedback import AudioFeedback
+from .lessons import DualPractice
 from .practice import PracticeCanvas
 from .profiles import (
     ACTION_LABELS,
     COMBO_GROUPS,
     COMBO_LABELS,
     DEFAULT_PROFILES,
+    EFFECT_LABELS,
     GESTURE_LABELS,
     PROFILE_LABELS,
+    SEAL_LABELS,
     action_for_event,
     export_profiles,
     import_profiles,
@@ -72,8 +78,32 @@ HAND_GESTURES = {
     "neutral": "手型待确认", "rest": "休息", "middle_scroll": "单中指",
     "pointer": "食指定位", "two_finger_scroll": "双指", "swipe_prepare": "张掌确认中",
     "swipe_ready": "张掌就绪", "swipe_uncertain": "张掌待确认", "fist_ready": "握拳就绪",
-    "fist_prepare": "握拳确认中", "transition_wait": "手型过渡",
+    "fist_prepare": "握拳确认中", "transition_wait": "手型过渡", "heart": "比心",
+    **{key.removeprefix("combo_"): label.split(" · ")[0] for key, label in SEAL_LABELS.items()},
+    "egg_victory": "V 手势", "egg_rock": "摇滚", "egg_pinky": "小指", "egg_touch": "指尖相碰",
 }
+
+
+NAV_ITEMS = (
+    ("控制台", "M3 3h7v7H3z M14 3h7v7h-7z M3 14h7v7H3z M14 14h7v7h-7z"),
+    ("手势映射", "M3 7h17l-4-4 M21 17H4l4 4 M20 7l-4 4 M4 17l4-4"),
+    ("练习场", "M21 12a9 9 0 1 1-9-9 M16 12a4 4 0 1 1-4-4 M12 12l9-9 M17 3v4h4"),
+    ("常规与校准", "M3 6h3m5 0h10M3 17h10m5 0h3 M11 6a2.5 2.5 0 1 1-5 0a2.5 2.5 0 1 1 5 0"
+     "M18 17a2.5 2.5 0 1 1-5 0a2.5 2.5 0 1 1 5 0"),
+    ("指针与手势", "M4 3l16 8-7 2-3 8z M14 14l6 6"),
+)
+
+
+def nav_icon(path):
+    icon = QIcon()
+    for state, color in ((QIcon.State.Off, "#9db1c9"), (QIcon.State.On, "#63dce3")):
+        svg = ('<svg xmlns="http://www.w3.org/2000/svg" width="60" height="44" viewBox="0 0 33 24">'
+               f'<path d="{path}" stroke="{color}" stroke-width="1.8" stroke-linecap="round" '
+               'stroke-linejoin="round" fill="none"/></svg>')
+        image = QPixmap()
+        image.loadFromData(svg.encode(), "SVG")
+        icon.addPixmap(image, QIcon.Mode.Normal, state)
+    return icon
 
 
 def label(text, name=None, wrap=False):
@@ -117,7 +147,7 @@ class VideoPreview(QLabel):
 
     def reset(self):
         self.source = None
-        self.setText("摄像头尚未启动\n\n点击「启动手势控制」操作其他软件\n也可以选择「仅预览」练习手势")
+        self.setText("摄像头未启动\n选择「仅预览」查看识别效果")
 
     def set_frame(self, pixmap):
         self.source = pixmap
@@ -159,8 +189,10 @@ class MainWindow(QMainWindow):
         self._active_profile_id = "default"
         self.feedback = AudioFeedback(self.settings.audio_feedback)
         self.setWindowTitle("HandBridge · 让手势连接你的桌面")
-        self.resize(1370, 870)
-        self.setMinimumSize(1080, 720)
+        available = self.screen().availableGeometry()
+        self.setMinimumSize(1080, 680)
+        self.resize(min(1370, available.width()-32), min(870, available.height()-56))
+        QDir.setSearchPaths("hbicons", [str(Path(__file__).with_name("assets") / "icons")])
         self.setStyleSheet(Path(__file__).with_name("style.qss").read_text(encoding="utf-8"))
         self.desktop_bar = DesktopBar(self.styleSheet())
         self._target_screen = None
@@ -171,6 +203,7 @@ class MainWindow(QMainWindow):
         self.desktop_bar.switch.clicked.connect(self._switch_screen)
         self.desktop_bar.moved_to_screen.connect(self._select_screen)
         self.camera_overlay = CameraOverlay()
+        self.desktop_effect = GestureEffect(self.camera_overlay)
         self.destroyed.connect(self.camera_overlay.deleteLater)
         self.desktop_bar.camera.toggled.connect(self._toggle_camera_overlay)
         self.desktop_bar.swap.clicked.connect(self.camera_overlay.switch_side)
@@ -178,6 +211,9 @@ class MainWindow(QMainWindow):
         self.desktop_bar.return_requested.connect(self._return_to_console)
         self.desktop_bar.stop.clicked.connect(self.runtime.stop)
         self.destroyed.connect(self.desktop_bar.deleteLater)
+        self.camera_window = CameraPanel(floating=True)
+        self.camera_window.setStyleSheet(self.styleSheet())
+        self.destroyed.connect(self.camera_window.deleteLater)
         self._build_ui()
         self._connect_runtime()
         self._load_controls()
@@ -197,16 +233,17 @@ class MainWindow(QMainWindow):
         header = QFrame()
         header.setObjectName("topbar")
         row = QHBoxLayout(header)
-        row.setContentsMargins(24, 16, 24, 16)
-        brand = QVBoxLayout()
-        brand.setSpacing(0)
-        brand.addWidget(label("HandBridge", "brand"))
-        brand.addWidget(label("GESTURE WORKSPACE", "brandAccent"))
-        row.addLayout(brand)
-        row.addSpacing(24)
+        row.setContentsMargins(24, 10, 24, 10)
+        header.setFixedHeight(64)
+        row.addWidget(label("HandBridge", "brand"))
+        row.addStretch()
         self.status_badge = label("● 已停止", "status")
         row.addWidget(self.status_badge)
-        row.addStretch()
+        row.addSpacing(8)
+        self.monitor_button = button("摄像小窗", self._update_camera_window, "mappingTab")
+        self.monitor_button.setCheckable(True)
+        self.monitor_button.setToolTip("在屏幕右上角显示实时识别画面，再次点击隐藏")
+        row.addWidget(self.monitor_button)
         self.start_button = button("仅预览", self._start)
         self.start_button.setToolTip("只显示识别结果，不发送鼠标或键盘输入")
         self.control_button = button("启动手势控制", self._control, "primary")
@@ -224,22 +261,24 @@ class MainWindow(QMainWindow):
         sidebar.setFixedWidth(166)
         nav = QVBoxLayout(sidebar)
         nav.setContentsMargins(12, 24, 12, 20)
-        nav.setSpacing(8)
-        nav.addWidget(label("工作空间", "eyebrow"))
-        nav.addSpacing(8)
+        nav.setSpacing(5)
         self.nav_group = QButtonGroup(self)
         self.nav_group.setExclusive(True)
         self.nav_buttons = []
-        for index, text in enumerate(("控制台", "手势映射", "练习场", "设置")):
+        for index, (text, path) in enumerate(NAV_ITEMS):
+            if index in (0, 3):
+                if index:
+                    nav.addSpacing(22)
+                nav.addWidget(label("工作空间" if index == 0 else "设置", "navGroup"))
             item = button(text, lambda checked=False, i=index: self._navigate(i), "nav")
+            item.setIcon(nav_icon(path))
+            item.setIconSize(QSize(26, 19))
             item.setCheckable(True)
             self.nav_group.addButton(item, index)
             self.nav_buttons.append(item)
             nav.addWidget(item)
         self.nav_buttons[0].setChecked(True)
         nav.addStretch()
-        nav.addWidget(label("单手操作 · 双手组合", "muted", True))
-        nav.addWidget(label("画面不会上传云端", "eyebrow", True))
         body.addWidget(sidebar)
         self.pages = QStackedWidget()
         self.pages.addWidget(self._dashboard())
@@ -254,8 +293,12 @@ class MainWindow(QMainWindow):
         row = QHBoxLayout(bottom)
         row.setContentsMargins(22, 10, 22, 10)
         self.hand_metric = label("手部：等待画面", "muted")
+        self.local_hint = label("摄像画面仅在本机处理", "muted")
+        row.addWidget(self.local_hint)
         self.fps_metric = label("处理帧率  —", "muted")
         self.latency_metric = label("处理延迟  —", "muted")
+        self.latency_metric.setToolTip(
+            "实时模式从摄像头交帧计到识别和已启用的输入操作完成，不含曝光、驱动内部等待及屏幕刷新。")
         row.addWidget(self.hand_metric)
         row.addSpacing(24)
         row.addWidget(self.fps_metric)
@@ -266,27 +309,27 @@ class MainWindow(QMainWindow):
         row.addWidget(self.shortcut_label)
         main.addWidget(bottom)
 
-    def _page(self, title, subtitle):
+    def _page(self, title, subtitle=""):
         page = QWidget()
         layout = QVBoxLayout(page)
         layout.setContentsMargins(26, 22, 26, 22)
-        layout.setSpacing(16)
-        layout.addWidget(label(title, "pageTitle"))
-        layout.addWidget(label(subtitle, "muted", True))
+        layout.setSpacing(14)
+        heading = QHBoxLayout()
+        heading.setSpacing(18)
+        heading.addWidget(label(title, "pageTitle"))
+        if subtitle:
+            heading.addWidget(label(subtitle, "muted", True), 1)
+        layout.addLayout(heading)
         return page, layout
 
     def _dashboard(self):
-        page, layout = self._page("控制台", "启动手势控制后，操作台会收起。伸出食指移动系统指针，捏合后松开可点击，双指上下移动可滚动。")
+        page, layout = self._page("控制台", "食指移动指针，捏合点击，双指滚动。")
         content = QHBoxLayout()
         content.setSpacing(18)
         left = QVBoxLayout()
         frame, video_layout = card()
-        title_row = QHBoxLayout()
-        title_row.addWidget(label("实时视野", "sectionTitle"))
-        title_row.addStretch()
-        title_row.addWidget(label("LOCAL  /  LIVE", "eyebrow"))
-        video_layout.addLayout(title_row)
         self.video = VideoPreview()
+        self.video_effect = GestureEffect(self.video)
         video_layout.addWidget(self.video, 1)
         hands_row = QHBoxLayout()
         self.hand_labels = {}
@@ -311,9 +354,8 @@ class MainWindow(QMainWindow):
         tools.addStretch()
         tools.addWidget(self.mirror_check)
         tools.addWidget(self.skeleton_check)
-        video_layout.addLayout(tools)
+        video_layout.insertLayout(0, tools)
         left.addWidget(frame, 1)
-        panel, panel_layout = card()
         row = QHBoxLayout()
         self.record_button = button("● 录制关键点", self._toggle_recording)
         self.replay_button = button("回放关键点", self._replay)
@@ -323,24 +365,29 @@ class MainWindow(QMainWindow):
         row.addWidget(self.replay_button)
         row.addWidget(self.cancel_replay_button)
         row.addStretch()
-        panel_layout.addLayout(row)
-        panel_layout.addWidget(label("仅保存手部关键点与时间戳；回放在模拟模式运行。", "eyebrow", True))
-        left.addWidget(panel)
+        row.addWidget(label("仅保存关键点，不录制视频", "muted"))
+        left.addLayout(row)
         content.addLayout(left, 1)
 
         right_container = QWidget()
         right = QVBoxLayout(right_container)
         right.setContentsMargins(0, 0, 0, 0)
-        right.setSpacing(16)
-        frame, info = card("当前工作区")
-        frame.setFixedWidth(260)
-        info.addWidget(label("前台应用", "eyebrow"))
-        self.application_label = label("尚未检测", "sectionTitle", True)
+        right.setSpacing(12)
+        frame, info = card()
+        info.setSpacing(8)
+        self.application_label = label("等待检测前台应用", "muted", True)
         self.application_label.setTextFormat(Qt.TextFormat.PlainText)
+        self.application_label.setSizePolicy(QSizePolicy.Policy.Ignored, QSizePolicy.Policy.Preferred)
+        summary = QHBoxLayout()
+        summary.addWidget(label("当前方案", "sectionTitle"))
+        summary.addStretch()
+        self.active_profile_label = label("通用", "metric", True)
+        self.active_profile_label.setAlignment(Qt.AlignmentFlag.AlignRight | Qt.AlignmentFlag.AlignVCenter)
+        self.active_profile_label.setTextFormat(Qt.TextFormat.PlainText)
+        self.active_profile_label.setMaximumWidth(150)
+        summary.addWidget(self.active_profile_label)
+        info.addLayout(summary)
         info.addWidget(self.application_label)
-        info.addWidget(label("当前生效方案", "eyebrow"))
-        self.active_profile_label = label("通用", "metric")
-        info.addWidget(self.active_profile_label)
         self.profile_mode = QComboBox()
         self.profile_mode.addItem("自动识别应用", "auto")
         self.profile_mode.addItem("手动锁定方案", "locked")
@@ -350,7 +397,8 @@ class MainWindow(QMainWindow):
         self.locked_profile.currentIndexChanged.connect(self._locked_profile_changed)
         info.addWidget(self.locked_profile)
         right.addWidget(frame)
-        frame, info = card("识别反馈")
+        frame, info = card()
+        info.setSpacing(8)
         self.gesture_source = label("操作手的当前手势", "eyebrow")
         info.addWidget(self.gesture_source)
         self.gesture_label = label("等待手部", "gesture", True)
@@ -368,10 +416,13 @@ class MainWindow(QMainWindow):
         info.addWidget(self.action_label)
         right.addWidget(frame)
         frame, info = card("最近动作")
+        info.setContentsMargins(16, 12, 16, 12)
+        info.setSpacing(7)
         self.action_log = QListWidget()
         self.action_log.setSelectionMode(QAbstractItemView.SelectionMode.NoSelection)
-        self.action_log.setMinimumHeight(100)
-        info.addWidget(self.action_log)
+        self.action_log.setMinimumHeight(60)
+        self.action_log.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Ignored)
+        info.addWidget(self.action_log, 1)
         right.addWidget(frame, 1)
         right_scroll = QScrollArea()
         right_scroll.setObjectName("feedbackScroll")
@@ -386,7 +437,7 @@ class MainWindow(QMainWindow):
         return page
 
     def _mapping_page(self):
-        page, layout = self._page("手势映射", "为不同应用配置动作。编辑内容只有在「保存并应用」后才会生效。")
+        page, layout = self._page("手势映射", "按应用配置动作，保存后生效。")
         frame, inner = card()
         row = QHBoxLayout()
         row.addWidget(label("正在编辑", "muted"))
@@ -439,7 +490,13 @@ class MainWindow(QMainWindow):
         self.custom_page.changed.connect(self._custom_changed)
         inner.addWidget(self.custom_page, 1)
         self.mapping_help = label("", "muted", True)
-        inner.addWidget(self.mapping_help)
+        help_row = QHBoxLayout()
+        help_row.addWidget(self.mapping_help, 1)
+        self.more_gestures = QCheckBox("更多手势")
+        self.more_gestures.setToolTip("展开额外的双手手势。已绑定的手势始终可见。")
+        self.more_gestures.toggled.connect(self._render_mappings)
+        help_row.addWidget(self.more_gestures)
+        inner.addLayout(help_row)
         row = QHBoxLayout()
         row.addWidget(button("导入方案", self._import_profiles))
         row.addWidget(button("导出方案", self._export_profiles))
@@ -453,58 +510,139 @@ class MainWindow(QMainWindow):
         return page
 
     def _practice_page(self):
-        page, layout = self._page("手势练习场", "用真实手势完成点击、拖拽和滚动。这里的全部动作只作用于练习区。")
-        layout.addWidget(label("练习模式 · 已关闭桌面输入", "notice"))
+        page, layout = self._page("练习场", "练习时不会控制桌面或发送快捷键。")
+        layout.setSpacing(11)
+        content = QHBoxLayout()
+        content.setSpacing(16)
         frame, inner = card()
         row = QHBoxLayout()
-        row.addWidget(label("01 捏合点击    →    02 拖动方块    →    03 双指滚动    →    04 双掌缩放", "sectionTitle"))
+        self.practice_tabs = QButtonGroup(self)
+        for i, title in enumerate(("双手练习", "单手操作")):
+            tab = QPushButton(title)
+            tab.setObjectName("mappingTab")
+            tab.setCheckable(True)
+            self.practice_tabs.addButton(tab, i)
+            row.addWidget(tab)
+        self.practice_tabs.button(0).setChecked(True)
         row.addStretch()
-        self.practice = PracticeCanvas()
-        row.addWidget(button("重新练习", self.practice.reset))
+        row.addWidget(button("重新练习", self._reset_practice))
         inner.addLayout(row)
-        inner.addWidget(self.practice, 1)
-        layout.addWidget(frame, 1)
+        self.practice_stack = QStackedWidget()
+        self.dual_practice = DualPractice()
+        self.practice = PracticeCanvas()
+        self.practice_stack.addWidget(self.dual_practice)
+        self.practice_stack.addWidget(self.practice)
+        self.practice_tabs.idClicked.connect(self._switch_practice)
+        inner.addWidget(self.practice_stack, 1)
+        content.addWidget(frame, 1)
+        monitor = QVBoxLayout()
+        self.practice_camera = CameraPanel()
+        self.practice_camera.setFixedWidth(272)
+        self.practice_camera.setMaximumHeight(334)
+        monitor.addWidget(self.practice_camera, 1)
+        self.practice_start = button("启动预览", self._start, "primary")
+        monitor.addWidget(self.practice_start)
+        monitor.addWidget(button("校准手势", self._calibrate))
+        monitor.addStretch()
+        content.addLayout(monitor)
+        layout.addLayout(content, 1)
+        self.practice_gesture = self.practice_camera.gesture
+        self.practice_gesture.setWordWrap(True)
+        self._configure_lessons()
+        return page
+
+    def open_practice(self):
+        """Start with single-hand practice, keeping the dual lessons one tab away."""
+        self._navigate(2)
+        self.practice_tabs.button(1).click()
+
+    def start_practice_preview(self):
+        if self.pages.currentIndex() == 2 and not self._closing and self.runtime.state == "stopped":
+            self._start()
+
+    def _switch_practice(self, index):
+        self.practice.cancel_drag()
+        self.practice_stack.setCurrentIndex(index)
+
+    def _reset_practice(self):
+        self.practice_stack.currentWidget().reset()
+
+    def _configure_lessons(self):
+        key = self.settings.locked_profile if self.settings.profile_mode == "locked" else self._active_profile_id
+        profile = self.settings.profiles.get(key, self.settings.profiles["default"])
+        self.dual_practice.configure(profile.get("custom_combos", ()), self.settings.combo_enabled,
+                                     self.settings.mirror)
+
+    def _settings_page(self):
+        page = QWidget()
+        layout = QVBoxLayout(page)
+        layout.setContentsMargins(26, 22, 26, 22)
+        layout.setSpacing(14)
+        self.settings_title = label(NAV_ITEMS[3][0], "pageTitle")
+        layout.addWidget(self.settings_title)
+        self.settings_stack = QStackedWidget()
+        self.settings_stack.addWidget(self._general_settings())
+        self.settings_stack.addWidget(self._pointer_settings())
+        layout.addWidget(self.settings_stack, 1)
         row = QHBoxLayout()
-        row.addWidget(button("启动预览", self._start))
-        row.addWidget(button("校准手势", self._calibrate))
+        self.setting_dirty_label = label("已保存", "muted")
+        row.addWidget(self.setting_dirty_label)
         row.addStretch()
-        self.practice_gesture = label("等待识别手部…", "metric", True)
-        row.addWidget(self.practice_gesture)
+        self.settings_revert = button("还原", self._revert)
+        self.settings_save = button("保存并应用", self._save, "primary")
+        row.addWidget(self.settings_revert)
+        row.addWidget(self.settings_save)
         layout.addLayout(row)
         return page
 
-    def _settings_page(self):
-        page, layout = self._page("设置与校准", "按你的使用习惯调整识别体验。修改后保存生效，摄像头更换需要重新连接。")
+    @staticmethod
+    def _settings_columns(left, right):
         scroll = QScrollArea()
         scroll.setWidgetResizable(True)
         container = QWidget()
-        grid = QGridLayout(container)
-        grid.setContentsMargins(0, 0, 0, 0)
-        grid.setSpacing(18)
-        frame, inner = card("识别与显示")
+        container.setObjectName("settingsColumns")
+        row = QHBoxLayout(container)
+        row.setContentsMargins(0, 0, 0, 0)
+        row.setSpacing(16)
+        row.addWidget(left, 1)
+        row.addWidget(right, 1)
+        scroll.setWidget(container)
+        return scroll
+
+    def _general_settings(self):
+        camera, inner = card("摄像头")
         form = QFormLayout()
         form.setSpacing(14)
         self.setting_camera = QComboBox()
         for index in range(6):
             self.setting_camera.addItem(f"摄像头 {index + 1}", index)
         self.setting_camera.currentIndexChanged.connect(self._settings_changed)
+        self.setting_directshow = QCheckBox("优先使用 DirectShow 取帧")
+        self.setting_directshow.setToolTip("若画面异常或摄像头顺序改变，可关闭此项并重新启动预览。")
+        self.setting_directshow.toggled.connect(self._settings_changed)
+        self.setting_tracker = QComboBox()
+        self.setting_tracker.addItem("标准双手（Tasks）", "tasks")
+        self.setting_tracker.addItem("跟手优先（双手）", "fast")
+        self.setting_tracker.addItem("轻量双手（更快）", "lite")
+        self.setting_tracker.addItem("兼容双手（Hands）", "legacy")
+        self.setting_tracker.setToolTip(
+            "标准双手在单手移动指针时减少全图搜索，跟手优先使用轻量模型。\n"
+            "这两种模式逐帧追踪操作手，新入镜的第二只手可能晚一两帧检出。\n"
+            "常用双手组合时可选轻量双手。若发生漏检，请切回标准双手。切换后需重新启动预览。")
+        self.setting_tracker.currentIndexChanged.connect(self._settings_changed)
         self.setting_mirror = QCheckBox("启用镜像预览")
         self.setting_skeleton = QCheckBox("显示手部骨架")
         self.setting_audio = QCheckBox("单击时播放提示音")
         self.setting_fast_tap = QCheckBox("短捏合明确松开时立即点击")
-        self.setting_adaptive = QCheckBox("快移跟手，停稳时减少抖动")
-        self.setting_adaptive.setToolTip(
-            "快速移动时短暂预测，慢移时减少抖动。检测到捏合带动食指时，光标会复位到弯指前。"
-        )
         self.setting_single = QCheckBox("桌面单手加速")
-        self.setting_single.setToolTip("自动选手且没有启用的双手动作时，桌面模式只跟踪一只手。关闭可始终跟踪双手。")
+        self.setting_single.setToolTip("桌面控制时，标准或兼容模型可仅跟踪一只手。要在桌面小窗玩双手彩蛋，请关闭加速。练习场始终跟踪双手。")
         self.setting_fast_tap.setToolTip("连续捏合至少三帧并清晰伸回食指时，省去一帧等待。容易误点时可关闭。")
-        self.setting_advanced = QCheckBox("启用挥手 / 握拳开合（需在映射中配置动作）")
+        self.setting_advanced = QCheckBox("启用挥手与握拳开合")
+        self.setting_advanced.setToolTip("需在手势映射中配置动作。")
         self.setting_mirror.toggled.connect(self._settings_changed)
         self.setting_skeleton.toggled.connect(self._settings_changed)
         self.setting_audio.toggled.connect(self._settings_changed)
         self.setting_fast_tap.toggled.connect(self._settings_changed)
-        self.setting_adaptive.toggled.connect(self._settings_changed)
         self.setting_single.toggled.connect(self._settings_changed)
         self.setting_advanced.toggled.connect(self._settings_changed)
         self.hand_combo = QComboBox()
@@ -512,24 +650,49 @@ class MainWindow(QMainWindow):
             self.hand_combo.addItem(text, value)
         self.hand_combo.currentIndexChanged.connect(self._settings_changed)
         form.addRow("视频来源", self.setting_camera)
-        form.addRow("镜像", self.setting_mirror)
-        form.addRow("叠加显示", self.setting_skeleton)
-        form.addRow("声音反馈", self.setting_audio)
-        form.addRow("快速点击", self.setting_fast_tap)
-        form.addRow("扩展手势", self.setting_advanced)
+        form.addRow("手部追踪", self.setting_tracker)
+        inner.addLayout(form)
+        if platform == "win32":
+            inner.addWidget(self.setting_directshow)
+        inner.addWidget(label("更换摄像头、采集方式或模型后，请重新启动预览。", "muted", True))
+        inner.addSpacing(12)
+        inner.addWidget(label("预览画面", "sectionTitle"))
+        inner.addWidget(self.setting_mirror)
+        inner.addWidget(self.setting_skeleton)
+        self.setting_seal_effects = QCheckBox("显示手势彩蛋")
+        self.setting_seal_effects.setToolTip("在摄像画面中播放隐藏特效。关闭后保留比心和已绑定的快捷键。")
+        self.setting_seal_effects.toggled.connect(self._settings_changed)
+        inner.addWidget(self.setting_seal_effects)
+        inner.addStretch()
+
+        preferences, inner = card("操作偏好")
+        form = QFormLayout()
         form.addRow("操作手", self.hand_combo)
         form.addRow("检测加速", self.setting_single)
         inner.addLayout(form)
-        inner.addWidget(label("单手加速时请只伸出操作手。指定左右手或绑定双手动作后，系统自动恢复双手检测。", "muted", True))
-        inner.addWidget(button("启动首次校准向导", self._calibrate))
-        inner.addWidget(label("检测与关键点处理均在本机完成。录制不会保存原始视频。", "muted", True))
+        inner.addWidget(label("操作手负责移动和点击。两手同时入镜时，自动模式优先右手。", "muted", True))
+        inner.addWidget(self.setting_fast_tap)
+        inner.addWidget(self.setting_audio)
+        inner.addWidget(self.setting_advanced)
+        inner.addSpacing(12)
+        inner.addWidget(label("手势校准", "sectionTitle"))
+        inner.addWidget(label("按引导确定手部活动区域与指针灵敏度。", "muted", True))
+        inner.addWidget(button("启动校准向导", self._calibrate))
         inner.addStretch()
-        grid.addWidget(frame, 0, 0)
-        frame, inner = card("移动与手势灵敏度")
+        return self._settings_columns(camera, preferences)
+
+    def _pointer_settings(self):
+        pointer, inner = card("指针与点击")
         form = QFormLayout()
-        form.setSpacing(12)
+        form.setSpacing(8)
+        self.setting_adaptive_pointer = QCheckBox("自适应指针")
+        self.setting_adaptive_pointer.setToolTip("关闭后使用原版 One Euro 滤波。移动响应设为 1.00 时关闭指针滤波。")
+        self.setting_adaptive_pointer.toggled.connect(self._settings_changed)
+        inner.addWidget(self.setting_adaptive_pointer)
+        movement, right = card("滚动与双手组合")
+        gestures = QFormLayout()
+        gestures.setSpacing(10)
         self.spin_fields = {}
-        form.addRow("自适应指针", self.setting_adaptive)
         field_specs = (
             ("smoothing", "移动响应", 0.05, 1.0, 0.05, ""),
             ("pinch_close", "捏合闭合阈值", 0.05, 0.8, 0.01, ""),
@@ -555,43 +718,32 @@ class MainWindow(QMainWindow):
                 spin.setToolTip("按画面比例计算，0.12 表示水平移动时两掌间距改变画面宽度的 12%。数值越小越灵敏。")
             spin.valueChanged.connect(self._settings_changed)
             self.spin_fields[key] = spin
-            form.addRow(text, spin)
+            target = gestures if key.startswith(("scroll_", "combo_")) else form
+            target.addRow(text, spin)
         inner.addLayout(form)
-        inner.addWidget(label("松开阈值应大于闭合阈值；两个阈值之间的缓冲可减少临界抖动。", "muted", True))
-        inner.addWidget(button("用最近的手型建议阈值", self._suggest_thresholds))
-        grid.addWidget(frame, 0, 1)
-        frame, inner = card("手部活动区域")
-        form = QFormLayout()
+        self.threshold_hint = label("松开阈值应大于闭合阈值。", "muted", True)
+        inner.addWidget(self.threshold_hint)
+        inner.addWidget(button("根据最近手型建议阈值", self._suggest_thresholds))
+        inner.addStretch()
+        right.addLayout(gestures)
+        right.addSpacing(12)
+        right.addWidget(label("手部活动区域", "sectionTitle"))
+        right.addWidget(label("控制时绿框对应整个屏幕，外侧虚线为手指预留移动空间。边界值为画面比例。", "muted", True))
+        grid = QGridLayout()
+        grid.setSpacing(10)
         self.rect_fields = []
-        for text in ("左边界", "上边界", "右边界", "下边界"):
+        for i, text in enumerate(("左边界", "上边界", "右边界", "下边界")):
             spin = QDoubleSpinBox()
             spin.setRange(0, 1)
             spin.setSingleStep(0.02)
             spin.valueChanged.connect(self._settings_changed)
             self.rect_fields.append(spin)
-            form.addRow(text, spin)
-        inner.addLayout(form)
-        inner.addWidget(label("数值是画面比例。控制时绿框映射整屏，外侧虚线预留活动空间。"
-                              "手腕容易出画面时，可将上、下边界一起调小。", "muted", True))
-        grid.addWidget(frame, 1, 0)
-        frame, inner = card("使用提示")
-        inner.addWidget(label("全局暂停\nCtrl + Alt + Space", "metric", True))
-        inner.addWidget(label("• 伸食指定位，捏合再松开即可单击\n• 捏住等拖拽就绪，再移动整只手。拖动中可以握拳，伸直食指放下\n• 伸出食指与中指，拇指远离，保持后上下移动手掌滚动\n• 握拳与张掌各保持约 0.2 秒后切换可触发开合动作\n• 挥手和开合需开启扩展并配置动作，握拳不区分拇指位置", "muted", True))
-        inner.addWidget(label("桌面控制始终需要你在控制台明确开启；切换页面后会回到预览。", "muted", True))
-        inner.addStretch()
-        grid.addWidget(frame, 1, 1)
-        grid.setColumnStretch(0, 1)
-        grid.setColumnStretch(1, 1)
-        scroll.setWidget(container)
-        layout.addWidget(scroll, 1)
-        row = QHBoxLayout()
-        self.setting_dirty_label = label("已保存", "muted")
-        row.addWidget(self.setting_dirty_label)
-        row.addStretch()
-        row.addWidget(button("还原", self._revert))
-        row.addWidget(button("保存并应用", self._save, "primary"))
-        layout.addLayout(row)
-        return page
+            spin.setAccessibleName(text)
+            grid.addWidget(label(text), i//2, 2*(i%2))
+            grid.addWidget(spin, i//2, 2*(i%2)+1)
+        right.addLayout(grid)
+        right.addStretch()
+        return self._settings_columns(pointer, movement)
 
     def _connect_runtime(self):
         self.runtime.frame_ready.connect(self._on_frame)
@@ -610,8 +762,15 @@ class MainWindow(QMainWindow):
             self._desktop_pending = False
             self.runtime.set_control_enabled(False)
         self.practice.cancel_drag()
-        self.pages.setCurrentIndex(index)
+        if index >= 3:
+            self.settings_title.setText(self.nav_buttons[index].text())
+            self.settings_stack.setCurrentIndex(index-3)
+        self.pages.setCurrentIndex(min(index, 3))
         self.nav_buttons[index].setChecked(True)
+        if index == 2:
+            self._configure_lessons()
+        else:
+            self.practice_camera.clear()
         self._on_status(self.runtime.state)
 
     def _start(self):
@@ -692,6 +851,7 @@ class MainWindow(QMainWindow):
         if self.runtime.thumbnail_visible:
             self.camera_overlay.present(self._target_screen)
         else:
+            self.desktop_effect.stop()
             self.camera_overlay.hide()
 
     def pause_control(self):
@@ -717,6 +877,8 @@ class MainWindow(QMainWindow):
         self._target_screen = self._screen_key = None
         self._toggle_camera_overlay(self.desktop_bar.camera.isChecked())
         self.runtime.preview_visible = True
+        self.camera_window.hide()
+        self.camera_window.clear()
         if self.runtime.state in ("controlling", "paused"):
             self.runtime.set_control_enabled(False)
         self.runtime.set_desktop_rect(None)
@@ -752,7 +914,18 @@ class MainWindow(QMainWindow):
         stopped = state in {"stopped", "error"}
         active = state in {"preview", "controlling", "paused"}
         replay = getattr(self.runtime, "replay_active", False)
+        self.local_hint.setVisible(stopped and not replay)
+        for metric in (self.hand_metric, self.fps_metric, self.latency_metric):
+            metric.setVisible(not stopped or replay)
+        self.practice_camera.title.setText("关键点回放" if replay else "实时画面")
         self.start_button.setEnabled(stopped and not replay)
+        self.practice_start.setEnabled(stopped and not replay)
+        self.practice_start.setText("启动预览" if stopped else "摄像头连接中…" if state == "starting"
+                                    else "正在回放" if replay else "预览中")
+        self.monitor_button.setEnabled(active and not replay and self.pages.currentIndex() != 2)
+        if not self.monitor_button.isEnabled():
+            self.monitor_button.setChecked(False)
+        self._update_camera_window()
         self.control_button.setEnabled((stopped or state in {"preview", "paused"})
                                        and self.pages.currentIndex() == 0 and not replay
                                        and not self._desktop_pending)
@@ -761,6 +934,12 @@ class MainWindow(QMainWindow):
         self.pause_button.setText("取消控制" if self._desktop_pending else "暂停")
         self.pause_button.setEnabled(self._desktop_pending or state in {"preview", "controlling"})
         self.stop_button.setEnabled(state not in {"stopped", "stopping", "error"})
+        self.start_button.setVisible(stopped and not replay and self.pages.currentIndex() != 2)
+        self.start_button.setText("仅预览" if self.pages.currentIndex() == 0 else "启动摄像头")
+        self.monitor_button.setVisible(self.monitor_button.isEnabled())
+        self.control_button.setVisible(self.pages.currentIndex() == 0 and not replay)
+        self.pause_button.setVisible(self.pause_button.isEnabled())
+        self.stop_button.setVisible(not stopped)
         self.camera_combo.setEnabled(stopped)
         self.record_button.setEnabled(active and not replay)
         self.replay_button.setEnabled(stopped and not self._recording and not replay)
@@ -769,6 +948,9 @@ class MainWindow(QMainWindow):
             self.practice.cancel_drag()
         if stopped:
             self._frame_pixmap = None
+            self.video_effect.stop()
+            self.practice_camera.clear()
+            self.practice_gesture.setText("等待识别手部…")
             self.video.reset()
             self.gesture_source.setText("操作手的当前手势")
             self.gesture_label.setText("等待手部")
@@ -783,12 +965,36 @@ class MainWindow(QMainWindow):
             if self._closing:
                 QTimer.singleShot(0, self.close)
 
+    def _update_camera_window(self):
+        live = (self.runtime.state in {"preview", "controlling", "paused"}
+                and not self.runtime.replay_active and not self._closing)
+        visible = live and not self._desktop_active and self.monitor_button.isChecked()
+        panel = self.camera_window
+        if not visible:
+            panel.hide()
+            panel.clear()
+            return
+        screen = self.screen()
+        area = screen.availableGeometry()
+        panel.move(area.right() - panel.width() - 15, area.top() + 16)
+        panel.show()
+
+    @staticmethod
+    def _image(frame):
+        # Own the pixels even if the worker or camera recycles its array.
+        height, width = frame.shape[:2]
+        return QImage(frame.data, width, height, frame.strides[0], QImage.Format.Format_BGR888).copy()
+
     def _on_frame(self, frame):
         if self._desktop_active or self.runtime.state in {"stopped", "stopping", "error"}:
             return
-        # copy() owns the pixel buffer after the worker releases its ndarray.
-        height, width = frame.shape[:2]
-        image = QImage(frame.data, width, height, frame.strides[0], QImage.Format.Format_BGR888).copy()
+        image = self._image(frame)
+        if self.pages.currentIndex() == 2:
+            self.practice_camera.set_frame(image)
+        if self.camera_window.isVisible():
+            self.camera_window.set_frame(image)
+        if self.pages.currentIndex() != 0 and self._calibration is None:
+            return
         self._frame_pixmap = QPixmap.fromImage(image)
         self.video.set_frame(self._frame_pixmap)
         if self._calibration is not None:
@@ -810,6 +1016,7 @@ class MainWindow(QMainWindow):
             "transition_wait": "手型过渡中 · 请完成握拳或张掌",
             "combo_prepare": "双手确认中 · 请保持",
             "combo_changing": "双手切换中",
+            "combo_release": "已切换方案 · 请先换手型",
             "combo_palms": "双掌就绪",
             "combo_fists": "双拳就绪",
         }.get(result.gesture, "识别中"))
@@ -826,26 +1033,48 @@ class MainWindow(QMainWindow):
         # Discrete events survive UI frame coalescing even when the latest
         # displayed frame has already returned to the ready pose.
         shortcut_ids = {"swipe_left", "swipe_right", "swipe_up", "swipe_down",
-                        "fist_open", "open_fist", *COMBO_LABELS}
+                        "fist_open", "open_fist", *COMBO_LABELS, *EGG_LABELS}
         shortcut = next((event for event in reversed(result.events)
                          if event.name in shortcut_ids or event.name == "custom_combo"), None)
         if result.combo_hint:
             name = result.combo_hint
         if shortcut is not None:
             name = GESTURE_LABELS.get(shortcut.name, shortcut.data.get("name", name))
+            technique = shortcut.data.get("technique")
+            if technique and technique != "charge":
+                name += "  " + technique
         shortcut_name = shortcut.name if shortcut is not None else result.gesture
         custom = shortcut_name.startswith("custom_")
-        combined = custom or shortcut_name.startswith("combo_")
+        combined = custom or shortcut_name.startswith("combo_") or shortcut_name in EGG_LABELS
         self.gesture_source.setText("自定义组合" if custom else "双手组合" if combined else "操作手的当前手势")
-        if shortcut_name in shortcut_ids:
+        if shortcut_name in EGG_LABELS:
+            name = "彩蛋 · " + EGG_LABELS[shortcut_name]
+        elif shortcut_name in shortcut_ids and shortcut_name not in EFFECT_LABELS:
             mapping = self.settings.profiles.get(self._active_profile_id,
                                                  self.settings.profiles["default"])
             if mapping.get(shortcut_name, "do_nothing") == "do_nothing":
                 name += " · 当前方案未配置动作"
         self.gesture_label.setText(name)
+        if self.camera_window.isVisible():
+            self.camera_window.set_gesture(name)
+        for event in result.events:
+            if event.name in EFFECT_LABELS or event.name in EGG_LABELS:
+                if event.name != "combo_heart" and not self.settings.show_seal_effects:
+                    continue
+                center = event.data.get("center", (.5, .5))
+                technique = event.data.get("technique")
+                if self._desktop_active and self.camera_overlay.isVisible():
+                    self.desktop_effect.play(event.name, center, technique=technique)
+                if self.camera_window.isVisible():
+                    self.camera_window.celebrate(event.name, center, technique)
+                if self.pages.currentIndex() == 2:
+                    self.practice_camera.celebrate(event.name, center, technique)
+                elif not self._desktop_active and self.pages.currentIndex() == 0:
+                    pixmap = self._frame_pixmap
+                    aspect = pixmap.width()/pixmap.height() if pixmap and pixmap.height() else None
+                    self.video_effect.play(event.name, center, aspect, technique)
         if self._desktop_active:
             self.desktop_bar.update_feedback(self.active_profile_label.text(), name)
-        self.practice_gesture.setText(name)
         self.progress.setValue(int(max(0, min(1, result.progress)) * 100))
         ratio = getattr(result, "pinch_ratio", None)
         close, open_ = self.settings.pinch_close, self.settings.pinch_open
@@ -857,6 +1086,7 @@ class MainWindow(QMainWindow):
                 "combo_fists": "同时张开双手完成组合",
                 "combo_prepare": "保持手型直到进度条填满",
                 "combo_changing": "请完成手型切换",
+                "combo_release": "换手型后可使用当前方案的快捷键",
                 "custom_pending": "按顺序完成动作，保持至进度条填满",
                 "custom_timeout": "请从第一步重新开始",
                 "custom_cooldown": "等待触发间隔结束后再做一次",
@@ -879,7 +1109,8 @@ class MainWindow(QMainWindow):
                 elif event.name == "drag_start":
                     self.feedback.play("click")
         if self.pages.currentIndex() == 2:
-            self.practice.apply_result(result)
+            self.practice_gesture.setText(name)
+            self.practice_stack.currentWidget().apply_result(result)
         if self._calibration is not None:
             self._calibration.update_result(result, name)
         if self.runtime.state != "controlling":
@@ -890,7 +1121,16 @@ class MainWindow(QMainWindow):
                 if event.name not in {"move", "drag"}:
                     action = action_for_event(event, mapping)
                     description = ACTION_LABELS.get(action, action.removeprefix("hotkey:").upper())
-                    if event.name in COMBO_LABELS:
+                    if event.name in EGG_LABELS:
+                        if not self.settings.show_seal_effects:
+                            continue
+                        description = "彩蛋 · " + EGG_LABELS[event.name]
+                    elif (event.name in SEAL_LABELS and not self.settings.show_seal_effects
+                            and action == "do_nothing"):
+                        description = f"识别结印 · {SEAL_LABELS[event.name]}"
+                    elif event.name in EFFECT_LABELS and action == "do_nothing":
+                        description = f"播放特效 · {EFFECT_LABELS[event.name]}"
+                    elif event.name in COMBO_LABELS:
                         description = f"{COMBO_LABELS[event.name]} → {description}"
                     elif event.name == "custom_combo":
                         description = f"{event.data['name']} → {description}"
@@ -916,6 +1156,10 @@ class MainWindow(QMainWindow):
             status = f"检测到 {count} 只手  ·  等待操作手"
         self.hand_metric.setText(status)
         fps = metrics.get("fps", metrics.get("processing_fps", 0))
+        for panel in (self.camera_window, self.practice_camera):
+            if panel.isVisible():
+                names = [HAND_GESTURES.get(gestures.get(side), missing) for side in HAND_NAMES]
+                panel.update_labels(*names, fps)
         latency = metrics.get("latency_ms", metrics.get("processing_ms", 0))
         p95 = metrics.get("p95_ms")
         self.fps_metric.setText(f"处理帧率  {fps:.1f} FPS")
@@ -925,7 +1169,9 @@ class MainWindow(QMainWindow):
         )
 
     def _on_profile(self, profile, title):
-        self._active_profile_id = profile
+        if profile != self._active_profile_id:
+            self._active_profile_id = profile
+            self._configure_lessons()
         self.active_profile_label.setText(PROFILE_LABELS.get(profile, profile))
         self.application_label.setText(title or "未知应用")
         self.application_label.setToolTip(title)
@@ -945,19 +1191,23 @@ class MainWindow(QMainWindow):
 
     def _load_controls(self):
         self._loading = True
+        self.threshold_hint.setText("松开阈值应大于闭合阈值。")
         values = self.draft
         self.camera_combo.setCurrentIndex(max(0, self.camera_combo.findData(values.camera_index)))
         self.setting_camera.setCurrentIndex(max(0, self.setting_camera.findData(values.camera_index)))
+        self.setting_directshow.setChecked(values.prefer_directshow)
+        self.setting_tracker.setCurrentIndex(self.setting_tracker.findData(values.tracker_backend))
+        self.setting_adaptive_pointer.setChecked(values.adaptive_pointer)
         self.mirror_check.setChecked(values.mirror)
         self.skeleton_check.setChecked(values.show_skeleton)
         self.setting_mirror.setChecked(values.mirror)
         self.setting_skeleton.setChecked(values.show_skeleton)
         self.setting_audio.setChecked(values.audio_feedback)
         self.setting_fast_tap.setChecked(values.fast_tap)
-        self.setting_adaptive.setChecked(values.adaptive_pointer)
         self.setting_single.setChecked(values.single_hand_speedup)
         self.setting_advanced.setChecked(values.advanced_gestures)
         self.setting_combo.setChecked(values.combo_enabled)
+        self.setting_seal_effects.setChecked(values.show_seal_effects)
         self.hand_combo.setCurrentIndex(max(0, self.hand_combo.findData(values.dominant_hand)))
         self.profile_mode.setCurrentIndex(max(0, self.profile_mode.findData(values.profile_mode)))
         for key, spin in self.spin_fields.items():
@@ -995,6 +1245,7 @@ class MainWindow(QMainWindow):
         self.setting_combo.setVisible(combined or custom)
         self.zoom_button.setVisible(combined)
         self.combo_help.setVisible(combined)
+        self.more_gestures.setVisible(combined)
         self.add_combo_button.setVisible(custom)
         self.custom_page.setVisible(custom)
         self.mapping_table.setVisible(not custom)
@@ -1005,7 +1256,9 @@ class MainWindow(QMainWindow):
         self.mapping_help.setText("自定义快捷键请在动作中选择「自定义组合键…」，例如 ctrl+shift+s。")
         if combined:
             gestures = {key: f"{group}    {text}" for group, entries in COMBO_GROUPS.items()
-                        for key, text in entries.items()}
+                        for key, text in entries.items()
+                        if key not in SEAL_LABELS or self.more_gestures.isChecked()
+                        or mapping.get(key, "do_nothing") != "do_nothing"}
         else:
             gestures = {k: v for k, v in GESTURE_LABELS.items() if k not in COMBO_LABELS}
         self.mapping_table.setRowCount(0)
@@ -1077,19 +1330,24 @@ class MainWindow(QMainWindow):
             widget.style().polish(widget)
         self.save_button.setEnabled(self._dirty)
         self.revert_button.setEnabled(self._dirty)
+        self.settings_save.setEnabled(self._dirty)
+        self.settings_revert.setEnabled(self._dirty)
 
     def _settings_changed(self):
         if self._loading:
             return
         self.draft.camera_index = self.setting_camera.currentData()
+        self.draft.prefer_directshow = self.setting_directshow.isChecked()
+        self.draft.tracker_backend = self.setting_tracker.currentData()
+        self.draft.adaptive_pointer = self.setting_adaptive_pointer.isChecked()
         self.draft.mirror = self.setting_mirror.isChecked()
         self.draft.show_skeleton = self.setting_skeleton.isChecked()
         self.draft.audio_feedback = self.setting_audio.isChecked()
         self.draft.fast_tap = self.setting_fast_tap.isChecked()
-        self.draft.adaptive_pointer = self.setting_adaptive.isChecked()
         self.draft.single_hand_speedup = self.setting_single.isChecked()
         self.draft.advanced_gestures = self.setting_advanced.isChecked()
         self.draft.combo_enabled = self.setting_combo.isChecked()
+        self.draft.show_seal_effects = self.setting_seal_effects.isChecked()
         self.draft.dominant_hand = self.hand_combo.currentData()
         self.draft.movement_rect = tuple(spin.value() for spin in self.rect_fields)
         for key, spin in self.spin_fields.items():
@@ -1134,6 +1392,7 @@ class MainWindow(QMainWindow):
             self.store.save(candidate)
             self.runtime.apply_settings(candidate)
             self.settings = deepcopy(candidate)
+            self._configure_lessons()
             self.feedback.enabled = self.settings.audio_feedback
             success = True
         except (OSError, ValueError) as error:
@@ -1149,14 +1408,12 @@ class MainWindow(QMainWindow):
         samples = list(getattr(self.runtime, "recent_ratios", ()))[-400:]
         suggestion = suggest_thresholds(samples)
         if suggestion is None:
-            self.notice.setText(
-                "样本不足或捏合/张开的分布太接近。保持预览，先张开手掌、再捏紧几次，然后重试。"
-            )
+            self.threshold_hint.setText("样本不足，请在预览中张掌、捏合几次再试。")
             return
         close, open_ = suggestion
         self.spin_fields["pinch_close"].setValue(close)
         self.spin_fields["pinch_open"].setValue(open_)
-        self.notice.setText(f"已按最近手型填入 {close:.2f} / {open_:.2f}，保存后生效。")
+        self.threshold_hint.setText(f"已填入 {close:.2f} / {open_:.2f}，保存后生效。")
 
     def _save(self):
         if self.draft.pinch_open <= self.draft.pinch_close:
@@ -1172,6 +1429,13 @@ class MainWindow(QMainWindow):
             self.runtime.apply_settings(candidate)
             self.settings = deepcopy(candidate)
             self.feedback.enabled = self.settings.audio_feedback
+            self._configure_lessons()
+            self.threshold_hint.setText("松开阈值应大于闭合阈值。")
+            if not self.settings.show_seal_effects:
+                for overlay in (self.video_effect, self.desktop_effect, self.camera_window.video.effect,
+                                self.practice_camera.video.effect):
+                    if getattr(overlay, "name", None) != "combo_heart":
+                        overlay.stop()
             self._refresh_profiles()
             self._mark_dirty()
             self.notice.setText("设置已保存并应用。控制桌面前，请在练习场确认手势。")
