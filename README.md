@@ -1,5 +1,7 @@
 # HandBridge
 
+合并版的设计取舍、历史回放数据和相关研究见 [改动总结与论文依据](HandBridge-改动总结与论文依据.md)。
+
 用普通摄像头，让手势连接桌面。HandBridge 是一个在本机运行的 Windows 手势交互工作台：实时展示手部关键点和识别反馈，提供校准、练习、应用方案与关键点回放，再将手势转换为鼠标和键盘操作。
 
 当前版本使用 **Python 3.11、PySide6 Widgets、OpenCV、MediaPipe Hand Landmarker 和 PyAutoGUI**。识别依靠关键点几何规则与基于时间的状态机，无需训练数据、PyTorch 或 CUDA。
